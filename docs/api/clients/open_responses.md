@@ -2,6 +2,11 @@
 
 The `OpenResponsesClient` uses OpenAI's [Responses API](https://platform.openai.com/docs/api-reference/responses) (`POST /v1/responses`) instead of the Chat Completions API. This client is useful for providers that implement the newer Responses API format.
 
+When `base_url` is omitted, `OPENAI_BASE_URL` is used before OpenAI's standard
+endpoint. When `api_key` is omitted, the canonical OpenAI endpoint uses
+`OPENAI_API_KEY`, OpenRouter endpoints use `OPENROUTER_API_KEY`, and other
+compatible endpoints require an explicit key.
+
 ## Key Differences from ChatCompletionsClient
 
 | Feature | ChatCompletionsClient | OpenResponsesClient |
@@ -26,8 +31,8 @@ For models that support extended thinking (like o1/o3), you can configure the re
 |-----------|------|---------|-------------|
 | `model` | `str` | required | Model identifier (e.g., `"gpt-4o"`, `"o1"`) |
 | `max_tokens` | `int` | `64_000` | Maximum output tokens |
-| `base_url` | `str \| None` | `None` | Custom API base URL |
-| `api_key` | `str \| None` | `None` | API key (falls back to `OPENAI_API_KEY` env var) |
+| `base_url` | `str \| None` | `None` | Custom API URL. Falls back to `OPENAI_BASE_URL`, then OpenAI's standard URL |
+| `api_key` | `str \| None` | `None` | API key. Uses the endpoint-specific environment key for OpenAI or OpenRouter; other endpoints require an explicit key |
 | `reasoning_effort` | `str \| None` | `None` | Reasoning effort for o1/o3 models: `"low"`, `"medium"`, `"high"` |
 | `timeout` | `float \| None` | `None` | Request timeout in seconds |
 | `max_retries` | `int` | `2` | Number of retries for transient errors |

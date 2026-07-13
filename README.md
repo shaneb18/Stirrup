@@ -128,6 +128,12 @@ For non-OpenAI providers, change the base URL of the `ChatCompletionsClient`, us
 
 ### OpenAI-Compatible APIs
 
+When `base_url` is omitted, `ChatCompletionsClient` reads `OPENAI_BASE_URL`
+before falling back to OpenAI's standard endpoint. When `api_key` is omitted,
+the canonical OpenAI endpoint uses `OPENAI_API_KEY`, OpenRouter endpoints use
+`OPENROUTER_API_KEY`, and other compatible endpoints require an explicit key.
+Explicit constructor values always take precedence.
+
 ```python
 # Create client using Deepseek's OpenAI-compatible endpoint
 client = ChatCompletionsClient(

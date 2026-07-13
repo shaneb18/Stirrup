@@ -1,11 +1,14 @@
-"""Shared utilities for OpenAI-compatible message and tool conversion.
+"""Shared utilities for OpenAI-compatible clients.
 
-These helper functions convert Stirrup's internal message and tool formats
-to the OpenAI API format. Since LiteLLM and the OpenAI SDK use identical
-formats, these utilities are shared between both client implementations.
+These helpers resolve OpenAI-compatible endpoints and credentials and convert
+Stirrup's internal message and tool formats to the OpenAI API format.
 """
 
+import os
 from typing import Any
+
+import httpx
+from openai import OpenAIError
 
 from stirrup.core.models import (
     AssistantMessage,
@@ -26,6 +29,36 @@ __all__ = [
     "to_openai_messages",
     "to_openai_tools",
 ]
+
+_DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+
+
+def _resolve_openai_endpoint_and_key(base_url: str | None, api_key: str | None) -> tuple[httpx.URL, str]:
+    """Resolve one canonical endpoint and the credential safe for its host."""
+    effective_base_url = base_url
+    if effective_base_url is None:
+        effective_base_url = os.environ.get("OPENAI_BASE_URL", _DEFAULT_OPENAI_BASE_URL)
+    endpoint = httpx.URL(effective_base_url)
+    if endpoint.scheme not in ("http", "https") or not endpoint.host:
+        raise httpx.InvalidURL("base_url must be an absolute HTTP(S) URL with a host")
+    if endpoint.userinfo:
+        raise httpx.InvalidURL("base_url must not include userinfo")
+
+    if api_key is not None:
+        return endpoint, api_key
+
+    host = endpoint.host.lower().rstrip(".")
+    if host == "api.openai.com":
+        environment_variable = "OPENAI_API_KEY"
+    elif host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+        environment_variable = "OPENROUTER_API_KEY"
+    else:
+        raise OpenAIError("Custom endpoints require an explicit api_key")
+
+    resolved_api_key = os.environ.get(environment_variable)
+    if resolved_api_key is None:
+        raise OpenAIError(f"Endpoint requires api_key or the {environment_variable} environment variable")
+    return endpoint, resolved_api_key
 
 
 def to_openai_tools(tools: dict[str, Tool]) -> list[dict[str, Any]]:

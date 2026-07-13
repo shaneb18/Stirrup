@@ -284,6 +284,19 @@ class TestResponseParsing:
 class TestOpenResponsesClient:
     """Tests for OpenResponsesClient class."""
 
+    async def test_responses_suffix_is_stripped_from_base_url(self) -> None:
+        """The Responses endpoint suffix is not duplicated by the SDK client."""
+        client = OpenResponsesClient(
+            model="gpt-4o",
+            base_url="https://openrouter.ai/api/v1/responses",
+            api_key="test-key",
+        )
+
+        try:
+            assert str(client._client.base_url) == "https://openrouter.ai/api/v1/"  # noqa: SLF001
+        finally:
+            await client._client.close()  # noqa: SLF001
+
     def test_client_properties(self) -> None:
         """Test client property accessors."""
         client = OpenResponsesClient(
