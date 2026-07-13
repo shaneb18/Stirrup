@@ -1222,7 +1222,6 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
         if turn > 0:
             self._logger.assistant_message(turn, max_turns, assistant_message)
 
-        finish_params: FinishParams | None = None
         tool_messages: list[ToolMessage] = []
         if assistant_message.tool_calls:
             # If multiple finish tools were called in one turn, refuse all of them without
@@ -1231,8 +1230,7 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
             finish_call_names = [tc.name for tc in assistant_message.tool_calls if tc.name in self._finish_tools]
             reject_all_finish_calls = len(finish_call_names) > 1
 
-            tool_messages = []
-            for tool_call in assistant_message.tool_calls:
+            for tool_call_index, tool_call in enumerate(assistant_message.tool_calls):
                 if reject_all_finish_calls and tool_call.name in self._finish_tools:
                     now = perf_counter()
                     tool_message = ToolMessage(
@@ -1256,14 +1254,30 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                 tool_message = await self.run_tool(tool_call, run_metadata)
                 tool_messages.append(tool_message)
 
-                if tool_message.success and tool_message.name in self._finish_tools:
-                    finish_tool = self._finish_tools[tool_message.name]
-                    finish_params = finish_tool.parameters.model_validate_json(tool_call.arguments)
-
                 # Log tool result immediately
                 self._logger.tool_result(tool_message)
 
-        return assistant_message, tool_messages, finish_params
+                if tool_message.success and tool_message.name in self._finish_tools:
+                    finish_tool = self._finish_tools[tool_message.name]
+                    finish_params = finish_tool.parameters.model_validate_json(tool_call.arguments)
+                    for skipped_call in assistant_message.tool_calls[tool_call_index + 1 :]:
+                        now = perf_counter()
+                        skipped_message = ToolMessage(
+                            content=(
+                                f"Skipped tool '{skipped_call.name}' because finish tool "
+                                f"'{tool_message.name}' completed successfully earlier in the same turn."
+                            ),
+                            tool_call_id=skipped_call.tool_call_id,
+                            name=skipped_call.name,
+                            success=False,
+                            tool_start_time=now,
+                            tool_end_time=now,
+                        )
+                        tool_messages.append(skipped_message)
+                        self._logger.tool_result(skipped_message)
+                    return assistant_message, tool_messages, finish_params
+
+        return assistant_message, tool_messages, None
 
     async def summarize_messages(
         self,

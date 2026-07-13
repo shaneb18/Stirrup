@@ -1,6 +1,7 @@
 """Tests for agent core functionality."""
 
 from io import BytesIO
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -108,6 +109,103 @@ async def test_agent_basic_finish() -> None:
     assert "token_usage" in run_metadata
     assert len(message_history) == 1  # One turn
     assert client.call_count == 1
+
+
+async def test_successful_finish_stops_later_tool_calls(tmp_path: Path) -> None:
+    """A successful finish preserves output before a later destructive call."""
+    from stirrup.tools.code_backends.local import LocalCodeExecToolProvider
+
+    response = AssistantMessage(
+        content="Create the output, finish, then delete it",
+        tool_calls=[
+            ToolCall(
+                name="code_exec",
+                arguments='{"cmd": "printf before-finish > artifact.txt"}',
+                tool_call_id="call_create",
+            ),
+            ToolCall(
+                name=DEFAULT_FINISH_TOOL_NAME,
+                arguments='{"reason": "Done", "paths": ["artifact.txt"]}',
+                tool_call_id="call_finish",
+            ),
+            ToolCall(
+                name="code_exec",
+                arguments='{"cmd": "rm artifact.txt"}',
+                tool_call_id="call_delete",
+            ),
+        ],
+        token_usage=TokenUsage(),
+    )
+    agent = Agent(
+        client=MockLLMClient([response]),
+        name="test-agent",
+        max_turns=1,
+        tools=[LocalCodeExecToolProvider()],
+    )
+    output_dir = tmp_path / "output"
+
+    async with agent.session(output_dir=output_dir) as session:
+        finish_params, history, _ = await session.run([UserMessage(content="Create an output")])
+
+    assert finish_params is not None
+    assert (output_dir / "artifact.txt").read_text() == "before-finish"
+    skipped_delete_results = [
+        message
+        for group in history
+        for message in group
+        if isinstance(message, ToolMessage) and message.tool_call_id == "call_delete"
+    ]
+    assert len(skipped_delete_results) == 1
+    assert not skipped_delete_results[0].success
+    assert "skipped" in str(skipped_delete_results[0].content).lower()
+
+
+@pytest.mark.parametrize(
+    "finish_arguments",
+    [
+        pytest.param('{"reason": "not ready"}', id="invalid-arguments"),
+        pytest.param(
+            '{"reason": "not ready", "paths": ["missing.txt"]}',
+            id="missing-output",
+        ),
+    ],
+)
+async def test_failed_or_invalid_finish_allows_later_tool_calls(
+    finish_arguments: str,
+    tmp_path: Path,
+) -> None:
+    """An unsuccessful finish does not prevent later recovery in the same turn."""
+    from stirrup.tools.code_backends.local import LocalCodeExecToolProvider
+
+    response = AssistantMessage(
+        content="Try to finish, then recover",
+        tool_calls=[
+            ToolCall(
+                name=DEFAULT_FINISH_TOOL_NAME,
+                arguments=finish_arguments,
+                tool_call_id="call_finish",
+            ),
+            ToolCall(
+                name="code_exec",
+                arguments='{"cmd": "printf recovered > recovery.txt"}',
+                tool_call_id="call_recover",
+            ),
+        ],
+        token_usage=TokenUsage(),
+    )
+    code_exec = LocalCodeExecToolProvider(temp_base_dir=tmp_path)
+    agent = Agent(
+        client=MockLLMClient([response]),
+        name="test-agent",
+        max_turns=1,
+        tools=[code_exec],
+    )
+
+    async with agent.session() as session:
+        finish_params, _history, _ = await session.run([UserMessage(content="Test task")])
+        assert await code_exec.file_exists("recovery.txt")
+
+    assert finish_params is None
 
 
 async def test_agent_max_turns() -> None:
