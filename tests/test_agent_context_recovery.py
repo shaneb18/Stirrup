@@ -1,6 +1,7 @@
 """Context-overflow and summarization recovery behavior."""
 
 from pathlib import Path
+from typing import cast
 
 import pytest
 from pytest import MonkeyPatch
@@ -14,6 +15,7 @@ from stirrup.core.models import (
     AssistantMessage,
     ChatMessage,
     ImageContentBlock,
+    LLMClient,
     SummaryMessage,
     SystemMessage,
     TokenUsage,
@@ -50,6 +52,88 @@ def _weighted_context_size(messages: list[ChatMessage], weights: dict[str, int])
         elif isinstance(message, UserMessage) and isinstance(message.content, list):
             size += weights.get("image-user", 0)
     return size
+
+
+class LegacyClient:
+    """Exercise the LLM client interface from before context budgets were split."""
+
+    def __init__(self, responses: list[AssistantMessage | Exception], *, max_tokens: int) -> None:
+        self.responses = responses
+        self._max_tokens = max_tokens
+        self.call_count = 0
+        self.messages_seen: list[list[ChatMessage]] = []
+
+    @property
+    def model_slug(self) -> str:
+        return "legacy-model"
+
+    @property
+    def max_tokens(self) -> int:
+        return self._max_tokens
+
+    async def generate(self, messages: list[ChatMessage], tools: dict[str, Tool]) -> AssistantMessage:
+        del tools
+        response = self.responses[self.call_count]
+        self.call_count += 1
+        self.messages_seen.append(list(messages))
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+async def test_legacy_client_uses_max_tokens_for_accepted_turn_budget() -> None:
+    """Existing custom clients continue after a non-finishing response."""
+    client = LegacyClient(
+        [
+            AssistantMessage(content="Working", tool_calls=[], token_usage=TokenUsage(input=10)),
+            _simple_finish_turn("done", "legacy-finish"),
+        ],
+        max_tokens=100,
+    )
+    agent = Agent(
+        client=cast(LLMClient, client),
+        name="legacy-client-agent",
+        max_turns=2,
+        tools=[],
+        context_summarization_cutoff=0.7,
+    )
+
+    async with agent.session(cache_on_interrupt=False) as session:
+        finish_params, _history, _metadata = await session.run("complete the task")
+
+    assert finish_params is not None
+    assert finish_params.reason == "done"
+    assert client.call_count == 2
+
+
+async def test_legacy_client_uses_max_tokens_when_bounding_overflow_summary() -> None:
+    """Overflow recovery can bound a summary using the legacy context budget."""
+    client = LegacyClient(
+        [
+            AssistantMessage(content="First step", tool_calls=[], token_usage=TokenUsage(input=10)),
+            AssistantMessage(content="Second step", tool_calls=[], token_usage=TokenUsage(input=50)),
+            ContextOverflowError("too much context"),
+            AssistantMessage(content="Earlier work summarized", tool_calls=[], token_usage=TokenUsage()),
+            _simple_finish_turn("recovered", "legacy-recovered"),
+        ],
+        max_tokens=100,
+    )
+    agent = Agent(
+        client=cast(LLMClient, client),
+        name="legacy-overflow-agent",
+        max_turns=4,
+        tools=[],
+        context_summarization_cutoff=1.0,
+    )
+
+    async with agent.session(cache_on_interrupt=False) as session:
+        finish_params, _history, _metadata = await session.run("recover from overflow")
+
+    assert finish_params is not None
+    assert finish_params.reason == "recovered"
+    assert client.call_count == 5
+    assert isinstance(client.messages_seen[3][-1], UserMessage)
+    assert client.messages_seen[3][-1].content == MESSAGE_SUMMARIZER
 
 
 async def test_context_overflow_summarizes_accepted_turns_and_retries() -> None:
@@ -122,7 +206,7 @@ async def test_context_overflow_summarizes_only_older_prefix_then_retries_with_l
 
     class SizeLimitedClient(MockLLMClient):
         def __init__(self) -> None:
-            super().__init__([], max_tokens=100)
+            super().__init__([], max_tokens=10, context_window_tokens=100)
             self.summary_requests: list[list[ChatMessage]] = []
 
         async def generate(self, messages: list[ChatMessage], tools: dict[str, Tool]) -> AssistantMessage:
@@ -138,8 +222,8 @@ async def test_context_overflow_summarizes_only_older_prefix_then_retries_with_l
                     "summary-prompt": 5,
                 },
             )
-            if size > self.max_tokens:
-                raise ContextOverflowError(f"context size {size} exceeds {self.max_tokens}")
+            if size > self.context_window_tokens:
+                raise ContextOverflowError(f"context size {size} exceeds {self.context_window_tokens}")
             if is_summary:
                 self.summary_requests.append(list(messages))
                 return summary_response
@@ -199,7 +283,7 @@ async def test_context_overflow_latest_turn_too_large_surfaces_without_replaying
 
     class LatestTurnTooLargeClient(MockLLMClient):
         def __init__(self) -> None:
-            super().__init__([], max_tokens=100)
+            super().__init__([], max_tokens=50_000, context_window_tokens=100)
             self.summary_requests = 0
 
         async def generate(self, messages: list[ChatMessage], tools: dict[str, Tool]) -> AssistantMessage:
@@ -214,8 +298,8 @@ async def test_context_overflow_latest_turn_too_large_surfaces_without_replaying
                     "summary-prompt": 5,
                 },
             )
-            if size > self.max_tokens:
-                raise ContextOverflowError(f"context size {size} exceeds {self.max_tokens}")
+            if size > self.context_window_tokens:
+                raise ContextOverflowError(f"context size {size} exceeds {self.context_window_tokens}")
             return marker_turn
 
     cache_dir = tmp_path / "oversized-latest-cache"
@@ -260,7 +344,7 @@ async def test_context_overflow_repeated_prefix_summary_overflow_preserves_all_a
 
     class RepeatedSummaryOverflowClient(MockLLMClient):
         def __init__(self) -> None:
-            super().__init__([], max_tokens=100)
+            super().__init__([], max_tokens=50_000, context_window_tokens=100)
             self.summary_requests: list[list[ChatMessage]] = []
 
         async def generate(self, messages: list[ChatMessage], tools: dict[str, Tool]) -> AssistantMessage:
@@ -277,8 +361,8 @@ async def test_context_overflow_repeated_prefix_summary_overflow_preserves_all_a
                     "tool:repeated-marker": 15,
                 },
             )
-            if size > self.max_tokens:
-                raise ContextOverflowError(f"context size {size} exceeds {self.max_tokens}")
+            if size > self.context_window_tokens:
+                raise ContextOverflowError(f"context size {size} exceeds {self.context_window_tokens}")
             if not any(isinstance(message, AssistantMessage) for message in messages):
                 return first_turn
             if not any(
@@ -334,7 +418,7 @@ async def test_context_overflow_bounded_summary_retains_atomic_text_only_image_t
 
     class SizeLimitedImageClient(MockLLMClient):
         def __init__(self) -> None:
-            super().__init__([], max_tokens=100)
+            super().__init__([], max_tokens=50_000, context_window_tokens=100)
             self.summary_requests: list[list[ChatMessage]] = []
 
         async def generate(self, messages: list[ChatMessage], tools: dict[str, Tool]) -> AssistantMessage:
@@ -351,8 +435,8 @@ async def test_context_overflow_bounded_summary_retains_atomic_text_only_image_t
                     "summary-prompt": 5,
                 },
             )
-            if size > self.max_tokens:
-                raise ContextOverflowError(f"context size {size} exceeds {self.max_tokens}")
+            if size > self.context_window_tokens:
+                raise ContextOverflowError(f"context size {size} exceeds {self.context_window_tokens}")
             if is_summary:
                 self.summary_requests.append(list(messages))
                 return summary_response
@@ -894,7 +978,7 @@ async def test_summarization_context_overflow_surfaces_without_discarding_turns(
         ContextOverflowError("summary context overflow"),
     ]
 
-    client = MockLLMClient(responses, max_tokens=1000)
+    client = MockLLMClient(responses, max_tokens=50_000, context_window_tokens=1000)
     agent = Agent(
         client=client,
         name="test-agent",

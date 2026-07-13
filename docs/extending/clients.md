@@ -20,7 +20,21 @@ All LLM clients must implement the [`LLMClient`][stirrup.core.models.LLMClient] 
 |--------|------|-------------|
 | `generate()` | `async method` | Generate next message with optional tool calls |
 | `model_slug` | `property` | Model identifier string (e.g., `"openai/gpt-4o"`) |
-| `max_tokens` | `property` | Maximum context window size |
+| `max_tokens` | `property` | Maximum provider response/output tokens |
+| `context_window_tokens` | `property` | Context capacity used to trigger history summarization |
+
+`max_tokens` and `context_window_tokens` are deliberately independent. Custom
+clients should use the former in provider requests and set the latter to the
+model's input-plus-output context capacity. For compatibility, an agent still
+treats `max_tokens` as the context capacity when an older custom client does not
+expose `context_window_tokens`. Add the explicit property when migrating so
+output and context budgets can be configured independently.
+
+When adapting provider errors, raise `OutputTokenLimitError` if a response stops
+because `max_tokens` was exhausted. Reserve `ContextOverflowError` for requests
+whose input conversation does not fit the model context. `Agent` may summarize
+and retry the latter; it deliberately surfaces the former to avoid repeating
+completed work with an unchanged output limit.
 
 ## Basic Implementation
 
@@ -40,10 +54,12 @@ class MyCustomClient:
         self,
         model: str,
         max_tokens: int = 64_000,
+        context_window_tokens: int = 64_000,
         api_key: str | None = None,
     ):
         self._model = model
         self._max_tokens = max_tokens
+        self._context_window_tokens = context_window_tokens
         self._api_key = api_key
 
     @property
@@ -53,6 +69,10 @@ class MyCustomClient:
     @property
     def max_tokens(self) -> int:
         return self._max_tokens
+
+    @property
+    def context_window_tokens(self) -> int:
+        return self._context_window_tokens
 
     async def generate(
         self,
@@ -79,7 +99,8 @@ from stirrup import Agent
 
 client = MyCustomClient(
     model="my-model-id",
-    max_tokens=100_000,
+    max_tokens=8_192,
+    context_window_tokens=100_000,
     api_key="...",
 )
 
@@ -102,9 +123,15 @@ from stirrup import AssistantMessage, ChatMessage, Tool, ToolCall, ToolMessage, 
 class OpenAIClient:
     """Direct OpenAI API client."""
 
-    def __init__(self, model: str = "gpt-4o", max_tokens: int = 128_000):
+    def __init__(
+        self,
+        model: str = "gpt-4o",
+        max_tokens: int = 8_192,
+        context_window_tokens: int = 128_000,
+    ):
         self._model = model
         self._max_tokens = max_tokens
+        self._context_window_tokens = context_window_tokens
         self._client = openai.AsyncOpenAI()
 
     @property
@@ -114,6 +141,10 @@ class OpenAIClient:
     @property
     def max_tokens(self) -> int:
         return self._max_tokens
+
+    @property
+    def context_window_tokens(self) -> int:
+        return self._context_window_tokens
 
     def _convert_message(self, msg: ChatMessage) -> dict:
         """Convert a message to OpenAI format."""
@@ -139,7 +170,12 @@ class OpenAIClient:
             for t in tools.values()
         ] or None
 
-        response = await self._client.chat.completions.create(model=self._model, messages=api_messages, tools=api_tools)
+        response = await self._client.chat.completions.create(
+            model=self._model,
+            messages=api_messages,
+            tools=api_tools,
+            max_completion_tokens=self._max_tokens,
+        )
         message = response.choices[0].message
 
         return AssistantMessage(
@@ -168,6 +204,10 @@ class MockClient:
 
     @property
     def max_tokens(self) -> int:
+        return 2_000
+
+    @property
+    def context_window_tokens(self) -> int:
         return 10_000
 
     async def generate(self, messages, tools) -> AssistantMessage:

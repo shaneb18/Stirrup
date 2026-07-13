@@ -6,4 +6,8 @@ endpoint. When `api_key` is omitted, OpenRouter endpoint hostnames use
 other compatible endpoints require an explicit key. Explicit constructor values
 always take precedence.
 
+`max_tokens` limits provider output. `context_window_tokens` separately tells the
+agent when conversation history is approaching the model's context capacity and
+should be summarized. Both default to `64_000`.
+
 ::: stirrup.clients.chat_completions_client

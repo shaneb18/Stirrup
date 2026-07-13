@@ -30,10 +30,17 @@ from stirrup.utils.logging import AgentLoggerBase
 class MockLLMClient(LLMClient):
     """Return a scripted response sequence while recording visible tools."""
 
-    def __init__(self, responses: list[AssistantMessage | Exception], max_tokens: int = 100_000) -> None:
+    def __init__(
+        self,
+        responses: list[AssistantMessage | Exception],
+        max_tokens: int = 100_000,
+        *,
+        context_window_tokens: int = 100_000,
+    ) -> None:
         self.responses = responses
         self.call_count = 0
         self._max_tokens = max_tokens
+        self._context_window_tokens = context_window_tokens
         self.messages_seen: list[list[ChatMessage]] = []
         self.tools_seen: list[dict[str, Tool]] = []
 
@@ -44,6 +51,10 @@ class MockLLMClient(LLMClient):
     @property
     def max_tokens(self) -> int:
         return self._max_tokens
+
+    @property
+    def context_window_tokens(self) -> int:
+        return self._context_window_tokens
 
     def _record_request(self, messages: list[ChatMessage], tools: dict[str, Tool]) -> None:
         """Record one request before returning or raising its scripted response."""

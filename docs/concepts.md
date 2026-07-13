@@ -221,7 +221,8 @@ Use `ChatCompletionsClient` for OpenAI or OpenAI-compatible APIs:
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `model` | `str` | required | Model identifier (e.g., `"gpt-5"`, `"deepseek-chat"`) |
-| `max_tokens` | `int` | `64_000` | Context window size |
+| `max_tokens` | `int` | `64_000` | Maximum provider response/output tokens |
+| `context_window_tokens` | `int` | `64_000` | Positive context capacity used to trigger history summarization |
 | `base_url` | `str \| None` | `None` | Custom API URL. Falls back to `OPENAI_BASE_URL`, then OpenAI's standard URL |
 | `api_key` | `str \| None` | `None` | API key. Uses the endpoint-specific environment key for OpenAI or OpenRouter; other endpoints require an explicit key |
 | `timeout` | `float \| None` | `None` | Request timeout in seconds |
@@ -237,8 +238,9 @@ Use `LiteLLMClient` for Anthropic, Google, and other providers via [LiteLLM](htt
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `model_slug` | `str` | required | Provider/model string (e.g., `"anthropic/claude-sonnet-4-5"`) |
-| `max_tokens` | `int` | required | Context window size |
+| `model` | `str` | required | Provider/model string (e.g., `"anthropic/claude-sonnet-4-5"`) |
+| `max_tokens` | `int` | `64_000` | Maximum provider response/output tokens |
+| `context_window_tokens` | `int` | `64_000` | Positive context capacity used to trigger history summarization |
 | `reasoning_effort` | `str \| None` | `None` | For reasoning models (o1/o3) |
 | `kwargs` | `dict \| None` | `None` | Additional provider-specific arguments |
 
@@ -263,6 +265,10 @@ class MyCustomClient(LLMClient):
 
     @property
     def max_tokens(self) -> int:
+        return 8_192
+
+    @property
+    def context_window_tokens(self) -> int:
         return 128_000
 ```
 

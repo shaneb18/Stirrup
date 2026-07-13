@@ -1,8 +1,10 @@
 """Tests for OpenResponsesClient."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from openai import OpenAIError
 
 from stirrup.clients.open_responses_client import (
     OpenResponsesClient,
@@ -12,6 +14,7 @@ from stirrup.clients.open_responses_client import (
     _to_open_responses_input,
     _to_open_responses_tools,
 )
+from stirrup.core.exceptions import OutputTokenLimitError
 from stirrup.core.models import (
     AssistantMessage,
     SystemMessage,
@@ -297,15 +300,27 @@ class TestOpenResponsesClient:
         finally:
             await client._client.close()  # noqa: SLF001
 
+    @pytest.mark.parametrize("context_window_tokens", [0, -1])
+    def test_context_window_must_be_positive(self, context_window_tokens: int) -> None:
+        """Invalid context capacity is rejected before an Agent can divide by it."""
+        with pytest.raises(ValueError, match="context_window_tokens must be positive"):
+            OpenResponsesClient(
+                model="gpt-4o",
+                api_key="test-key",
+                context_window_tokens=context_window_tokens,
+            )
+
     def test_client_properties(self) -> None:
         """Test client property accessors."""
         client = OpenResponsesClient(
             model="gpt-4o",
             max_tokens=50000,
+            context_window_tokens=120000,
             api_key="test-key",
         )
         assert client.model_slug == "gpt-4o"
         assert client.max_tokens == 50000
+        assert client.context_window_tokens == 120000
 
     @pytest.mark.asyncio
     async def test_generate_basic(self) -> None:
@@ -425,29 +440,56 @@ class TestOpenResponsesClient:
         assert result.token_usage.reasoning == 80
         assert result.token_usage.answer == 20  # 100 - 80
 
-    @pytest.mark.asyncio
-    async def test_generate_incomplete_raises_error(self) -> None:
-        """Test that incomplete response raises ContextOverflowError."""
-        from stirrup.core.exceptions import ContextOverflowError
-
+    async def test_generate_output_limit_raises_actionable_error(self) -> None:
+        """Max-output incompleteness is not reported as input-context overflow."""
         client = OpenResponsesClient(
             model="gpt-4o",
+            max_tokens=456,
             api_key="test-key",
         )
 
         mock_response = MagicMock()
         mock_response.status = "incomplete"
-        mock_response.incomplete_details = "max_output_tokens reached"
+        mock_response.incomplete_details = SimpleNamespace(reason="max_output_tokens")
         mock_response.output = []
         mock_response.usage = MagicMock(input_tokens=100, output_tokens=0)
 
-        client._client.responses.create = AsyncMock(return_value=mock_response)  # type: ignore[method-assign]  # noqa: SLF001
+        create = AsyncMock(return_value=mock_response)
+        client._client.responses.create = create  # type: ignore[method-assign]  # noqa: SLF001
 
-        with pytest.raises(ContextOverflowError, match="incomplete"):
-            await client.generate(
-                messages=[UserMessage(content="Very long request")],
-                tools={},
-            )
+        try:
+            with pytest.raises(OutputTokenLimitError, match=r"gpt-4o.*max_tokens=456.*Increase max_tokens"):
+                await client.generate(
+                    messages=[UserMessage(content="Very long request")],
+                    tools={},
+                )
+        finally:
+            await client._client.close()  # noqa: SLF001
+
+        create.assert_awaited_once()
+
+    @pytest.mark.parametrize("incomplete_reason", ["content_filter", "context_length_exceeded", "future_reason"])
+    async def test_non_output_incomplete_response_is_not_token_limit(self, incomplete_reason: str) -> None:
+        """Only the exact output-cap reason maps to output exhaustion."""
+        client = OpenResponsesClient(model="gpt-4o", max_tokens=456, api_key="test-key")
+        mock_response = MagicMock(
+            status="incomplete",
+            incomplete_details=SimpleNamespace(reason=incomplete_reason),
+            output=[],
+            usage=MagicMock(input_tokens=100, output_tokens=0),
+        )
+        create = AsyncMock(return_value=mock_response)
+        client._client.responses.create = create  # type: ignore[method-assign]  # noqa: SLF001
+
+        try:
+            with pytest.raises(OpenAIError, match=incomplete_reason) as exc_info:
+                await client.generate([UserMessage(content="request")], {})
+        finally:
+            await client._client.close()  # noqa: SLF001
+
+        assert not isinstance(exc_info.value, OutputTokenLimitError)
+        assert "Increase max_tokens" not in str(exc_info.value)
+        create.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_instructions_from_system_message(self) -> None:

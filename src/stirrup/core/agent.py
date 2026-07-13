@@ -595,6 +595,11 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
         return self._client
 
     @property
+    def _context_window_tokens(self) -> int:
+        """Use the explicit context budget, or the legacy combined token budget."""
+        return getattr(self._client, "context_window_tokens", self._client.max_tokens)
+
+    @property
     def tools(self) -> dict[str, Tool]:
         """Currently active tools (available after entering session context)."""
         return self._active_tools
@@ -1631,7 +1636,7 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
         # complete older-turn prefix if the summarizer itself reaches capacity.
         for prefix_end, retained_assistant in reversed(assistant_turns[1:]):
             estimated_prefix_tokens = retained_assistant.token_usage.input
-            if estimated_prefix_tokens and estimated_prefix_tokens >= self._client.max_tokens:
+            if estimated_prefix_tokens and estimated_prefix_tokens >= self._context_window_tokens:
                 continue
             try:
                 return await self._summarize_message_prefix(messages, prefix_end)
@@ -1983,7 +1988,7 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
             if finish_params:
                 break
 
-            pct_context_used = assistant_message.token_usage.total / self._client.max_tokens
+            pct_context_used = assistant_message.token_usage.total / self._context_window_tokens
             if pct_context_used >= self._context_summarization_cutoff and accepted_turn != self._max_turns:
                 self._logger.context_summarization_start(pct_context_used, self._context_summarization_cutoff)
                 try:

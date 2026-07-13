@@ -73,6 +73,53 @@ async def test_agent_basic_finish() -> None:
     assert client.call_count == 1
 
 
+async def test_output_limit_does_not_control_context_summarization() -> None:
+    """A small provider output cap does not consume Agent context capacity."""
+    responses = [
+        AssistantMessage(
+            content="Working on the task",
+            tool_calls=[],
+            token_usage=TokenUsage(input=700, answer=100),
+        ),
+        AssistantMessage(
+            content="Finished",
+            tool_calls=[
+                ToolCall(
+                    name=DEFAULT_FINISH_TOOL_NAME,
+                    arguments='{"reason": "done", "paths": []}',
+                    tool_call_id="finish",
+                )
+            ],
+            token_usage=TokenUsage(input=50, answer=10),
+        ),
+        AssistantMessage(
+            content="This response should remain unused",
+            tool_calls=[],
+            token_usage=TokenUsage(),
+        ),
+    ]
+    client = MockLLMClient(
+        responses,
+        max_tokens=1_000,
+        context_window_tokens=64_000,
+    )
+    agent = Agent(
+        client=client,
+        name="test-agent",
+        max_turns=2,
+        tools=[],
+        finish_tool=SIMPLE_FINISH_TOOL,
+        context_summarization_cutoff=0.7,
+    )
+
+    async with agent.session(cache_on_interrupt=False) as session:
+        finish_params, _history, _metadata = await session.run("do the task")
+
+    assert finish_params is not None
+    assert finish_params.reason == "done"
+    assert client.call_count == 2
+
+
 async def test_successful_finish_stops_later_tool_calls(tmp_path: Path) -> None:
     """A successful finish preserves output before a later destructive call."""
     from stirrup.tools.code_backends.local import LocalCodeExecToolProvider
@@ -907,7 +954,7 @@ async def test_summarize_history_has_one_summary_per_trajectory() -> None:
     - history[1] (post-first-summary) has exactly 1 SummaryMessage
     - history[2] (post-second-summary, final) has exactly 1 SummaryMessage
     """
-    # max_tokens=1000 and cutoff=0.3 means summarization triggers when
+    # context_window_tokens=1000 and cutoff=0.3 means summarization triggers when
     # token_usage.total >= 300. Turns without tool calls also trigger
     # "Please continue" messages from block_successive_assistant_messages.
 
@@ -950,7 +997,7 @@ async def test_summarize_history_has_one_summary_per_trajectory() -> None:
         ),
     ]
 
-    client = MockLLMClient(responses, max_tokens=1000)
+    client = MockLLMClient(responses, max_tokens=50_000, context_window_tokens=1000)
 
     agent = Agent(
         client=client,

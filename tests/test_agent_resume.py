@@ -13,6 +13,7 @@ from stirrup.constants import DEFAULT_FINISH_TOOL_NAME
 from stirrup.core import cache as cache_module
 from stirrup.core.agent import Agent
 from stirrup.core.cache import CacheManager
+from stirrup.core.exceptions import OutputTokenLimitError
 from stirrup.core.models import (
     AssistantMessage,
     ChatMessage,
@@ -176,6 +177,64 @@ class FailingExitLogger(FailOnceLogger):
     ) -> None:
         super().__exit__(exc_type, exc_val, exc_tb)
         self.fail_once("logger exit failed after finish")
+
+
+async def test_output_token_limit_is_not_retried_and_preserves_cached_work(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A response-budget failure leaves completed work resumable without replaying it."""
+    executions: list[str] = []
+    marker_tool = _recording_marker_tool(executions)
+    completed_turn = AssistantMessage(
+        content="Recording progress",
+        tool_calls=[
+            ToolCall(
+                name="marker",
+                arguments='{"value": "once"}',
+                tool_call_id="output-marker",
+            )
+        ],
+        token_usage=TokenUsage(input=100, answer=50),
+    )
+    client = MockLLMClient(
+        [
+            completed_turn,
+            OutputTokenLimitError(
+                model_slug="mock-model",
+                max_tokens=500,
+                provider_reason="length",
+            ),
+            AssistantMessage(
+                content="This response should remain unused",
+                tool_calls=[],
+                token_usage=TokenUsage(),
+            ),
+        ],
+        max_tokens=500,
+        context_window_tokens=100_000,
+    )
+    cache_dir = tmp_path / "output-token-limit-cache"
+    monkeypatch.setattr(cache_module, "DEFAULT_CACHE_DIR", cache_dir)
+    agent = Agent(
+        client=client,
+        name="output-limit-agent",
+        max_turns=3,
+        tools=[marker_tool],
+        finish_tool=SIMPLE_FINISH_TOOL,
+    )
+
+    with pytest.raises(OutputTokenLimitError, match=r"max_tokens=500.*Increase max_tokens"):
+        async with agent.session(resume=True, clear_cache_on_success=False) as session:
+            await session.run("record durable progress")
+
+    assert client.call_count == 2
+    assert executions == ["once"]
+    task_hash = CacheManager(cache_base_dir=cache_dir).list_caches()[0]
+    cached = CacheManager(cache_base_dir=cache_dir).load_state(task_hash)
+    assert cached is not None
+    assert completed_turn in cached.msgs
+    assert any(isinstance(message, ToolMessage) and message.tool_call_id == "output-marker" for message in cached.msgs)
 
 
 async def test_summary_callback_failure_resumes_after_completed_tool(

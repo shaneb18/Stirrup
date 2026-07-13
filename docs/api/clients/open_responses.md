@@ -31,6 +31,7 @@ For models that support extended thinking (like o1/o3), you can configure the re
 |-----------|------|---------|-------------|
 | `model` | `str` | required | Model identifier (e.g., `"gpt-4o"`, `"o1"`) |
 | `max_tokens` | `int` | `64_000` | Maximum output tokens |
+| `context_window_tokens` | `int` | `64_000` | Positive context capacity used to trigger history summarization |
 | `base_url` | `str \| None` | `None` | Custom API URL. Falls back to `OPENAI_BASE_URL`, then OpenAI's standard URL |
 | `api_key` | `str \| None` | `None` | API key. Uses the endpoint-specific environment key for OpenAI or OpenRouter; other endpoints require an explicit key |
 | `reasoning_effort` | `str \| None` | `None` | Reasoning effort for o1/o3 models: `"low"`, `"medium"`, `"high"` |

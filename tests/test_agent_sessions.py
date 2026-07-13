@@ -50,6 +50,10 @@ class ConcurrentPromptClient(LLMClient):
     def max_tokens(self) -> int:
         return 100_000
 
+    @property
+    def context_window_tokens(self) -> int:
+        return 100_000
+
     async def generate(self, messages: list[ChatMessage], tools: dict[str, Tool]) -> AssistantMessage:
         assert DEFAULT_FINISH_TOOL_NAME in tools
         prompt = next(
@@ -85,6 +89,10 @@ class ConcurrentFileClient(LLMClient):
 
     @property
     def max_tokens(self) -> int:
+        return 100_000
+
+    @property
+    def context_window_tokens(self) -> int:
         return 100_000
 
     async def generate(self, messages: list[ChatMessage], tools: dict[str, Tool]) -> AssistantMessage:

@@ -9,10 +9,10 @@ import logging
 from time import perf_counter
 from typing import Any
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, OpenAIError
 
 from stirrup.clients.utils import _resolve_openai_endpoint_and_key
-from stirrup.core.exceptions import ContextOverflowError
+from stirrup.core.exceptions import OutputTokenLimitError
 from stirrup.core.models import (
     AssistantMessage,
     AudioContentBlock,
@@ -260,7 +260,11 @@ class OpenResponsesClient(LLMClient):
 
     Example:
         >>> # Standard OpenAI usage
-        >>> client = OpenResponsesClient(model="gpt-4o", max_tokens=128_000)
+        >>> client = OpenResponsesClient(
+        ...     model="gpt-4o",
+        ...     max_tokens=8_192,
+        ...     context_window_tokens=128_000,
+        ... )
         >>>
         >>> # Custom OpenAI-compatible endpoint
         >>> client = OpenResponsesClient(
@@ -275,6 +279,7 @@ class OpenResponsesClient(LLMClient):
         model: str,
         max_tokens: int = 64_000,
         *,
+        context_window_tokens: int = 64_000,
         base_url: str | None = None,
         api_key: str | None = None,
         reasoning_effort: str | None = None,
@@ -288,6 +293,8 @@ class OpenResponsesClient(LLMClient):
         Args:
             model: Model identifier (e.g., 'gpt-4o', 'o1-preview').
             max_tokens: Maximum output tokens. Defaults to 64,000.
+            context_window_tokens: Context capacity used to decide when Agent history
+                should be summarized. Must be positive. Defaults to 64,000.
             base_url: API base URL. If None, reads ``OPENAI_BASE_URL`` before
                 using OpenAI's standard URL. Use for OpenAI-compatible providers.
             api_key: API key for authentication. Explicit values always win. If None,
@@ -302,9 +309,16 @@ class OpenResponsesClient(LLMClient):
             instructions: Default system-level instructions. Can be overridden by
                 SystemMessage in the messages list.
             kwargs: Additional arguments passed to responses.create().
+
+        Raises:
+            ValueError: If ``context_window_tokens`` is not positive.
         """
+        if context_window_tokens <= 0:
+            raise ValueError("context_window_tokens must be positive")
+
         self._model = model
         self._max_tokens = max_tokens
+        self._context_window_tokens = context_window_tokens
         self._reasoning_effort = reasoning_effort
         self._default_instructions = instructions
         self._kwargs = kwargs or {}
@@ -329,6 +343,11 @@ class OpenResponsesClient(LLMClient):
         return self._max_tokens
 
     @property
+    def context_window_tokens(self) -> int:
+        """Context capacity used by agents for history summarization."""
+        return self._context_window_tokens
+
+    @property
     def model_slug(self) -> str:
         """Model identifier."""
         return self._model
@@ -349,7 +368,8 @@ class OpenResponsesClient(LLMClient):
             and token usage statistics.
 
         Raises:
-            ContextOverflowError: If the response is incomplete due to token limits.
+            OutputTokenLimitError: If the provider exhausts ``max_tokens``.
+            OpenAIError: If the response is incomplete for another provider reason.
         """
         # Convert messages to OpenResponses format
         instructions, input_items = _to_open_responses_input(messages)
@@ -383,13 +403,18 @@ class OpenResponsesClient(LLMClient):
         response = await self._client.responses.create(**request_kwargs)
         request_end_time = perf_counter()
 
-        # Check for incomplete response (context overflow)
+        # Incomplete output is not input context overflow. Only the exact
+        # max_output_tokens reason maps to OutputTokenLimitError.
         if response.status == "incomplete":
-            stop_reason = getattr(response, "incomplete_details", None)
-            raise ContextOverflowError(
-                f"Response incomplete for model {self.model_slug}: {stop_reason}. "
-                "Reduce max_tokens or message length and try again."
-            )
+            incomplete_details = getattr(response, "incomplete_details", None)
+            incomplete_reason = getattr(incomplete_details, "reason", None) or "unknown"
+            if incomplete_reason == "max_output_tokens":
+                raise OutputTokenLimitError(
+                    model_slug=self.model_slug,
+                    max_tokens=self._max_tokens,
+                    provider_reason=incomplete_reason,
+                )
+            raise OpenAIError(f"Response incomplete for model {self.model_slug}: {incomplete_reason}")
 
         # Parse response output
         content, tool_calls, reasoning = _parse_response_output(response.output)
