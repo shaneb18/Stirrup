@@ -8,11 +8,13 @@ import shutil
 import signal
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Self
 
 import anyio
 
-from stirrup.core.models import ImageContentBlock, Tool, ToolUseCountMetadata
+from stirrup.core.models import ImageContentBlock, Tool, ToolProvider, ToolUseCountMetadata
 
 from .base import (
     SHELL_TIMEOUT,
@@ -93,6 +95,19 @@ class LocalCodeExecToolProvider(CodeExecToolProvider):
     def temp_dir(self) -> Path | None:
         """Return the temp directory path, or None if not started."""
         return self._temp_dir
+
+    def fork_for_session(
+        self,
+        fork_provider: Callable[[ToolProvider], ToolProvider],
+    ) -> Self:
+        """Reconstruct configuration without sharing a live temp directory."""
+        del fork_provider
+        return type(self)(
+            allowed_commands=list(self._allowed_commands) if self._allowed_commands is not None else None,
+            temp_base_dir=self._temp_base_dir,
+            description=self._description,
+            shell_timeout=self._shell_timeout,
+        )
 
     def _check_absolute_paths(self, cmd: str) -> CommandResult | None:
         """Check if command contains absolute paths that could escape the temp directory.

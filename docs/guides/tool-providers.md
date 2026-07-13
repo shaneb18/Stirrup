@@ -17,32 +17,36 @@ All providers must implement the [`ToolProvider`][stirrup.core.models.ToolProvid
 
 | Member | Description |
 |--------|-------------|
-| `has_lifecycle = True` | Required marker to identify as a provider |
+| `fork_for_session(fork_provider)` | Reconstruct configuration with fresh, session-owned runtime state |
 | `__aenter__()` | Setup resources and return `Tool` or `list[Tool]` |
 | `__aexit__()` | Cleanup resources (close connections, delete temp files) |
 
 ## Basic Example
 
-An HTTP client provider that shares a connection pool:
+An HTTP client provider that shares a connection pool between tool calls within
+one session:
 
 ```python
 import httpx
 from pydantic import BaseModel, Field
 from stirrup import Tool, ToolResult, ToolUseCountMetadata
+from stirrup.core.models import ToolProvider
 
 
 class FetchParams(BaseModel):
     url: str = Field(description="URL to fetch")
 
 
-class HTTPToolProvider:
-    """Provides an HTTP fetch tool with shared client."""
-
-    has_lifecycle = True  # Required marker
+class HTTPToolProvider(ToolProvider):
+    """Provides an HTTP fetch tool with one client per session."""
 
     def __init__(self, timeout: float = 30.0):
         self.timeout = timeout
         self._client: httpx.AsyncClient | None = None
+
+    def fork_for_session(self, fork_provider):
+        # Reconstruct only configuration. Never copy _client.
+        return type(self)(timeout=self.timeout)
 
     async def __aenter__(self) -> Tool:
         # Setup: create HTTP client
@@ -74,14 +78,15 @@ class HTTPToolProvider:
 A provider can return multiple related tools:
 
 ```python
-class DatabaseToolProvider:
+class DatabaseToolProvider(ToolProvider):
     """Provides query and insert tools for a database."""
-
-    has_lifecycle = True
 
     def __init__(self, connection_string: str):
         self.connection_string = connection_string
         self._conn = None
+
+    def fork_for_session(self, fork_provider):
+        return type(self)(connection_string=self.connection_string)
 
     async def __aenter__(self) -> list[Tool]:
         self._conn = await connect(self.connection_string)
@@ -137,6 +142,32 @@ async with agent.session() as session:
 # Providers are cleaned up automatically
 ```
 
+Each `session()` call invokes `fork_for_session()` on every configured provider.
+The fork must reconstruct immutable configuration and create fresh runtime
+holders; it must not copy or share live clients, connections, sandboxes,
+temporary directories, exit stacks, or nested resource wrappers. This prevents
+one overlapping session from replacing or closing another session's resource.
+
+Treat the provider passed to `Agent(...)` as configuration and interact with the
+initialized tools through the `session` object. A provider may intentionally
+share caller-owned observation sinks or reusable coordination primitives, such
+as a rate limiter, but it must document that ownership.
+
+If one provider stores a reference to another provider, preserve the graph via
+the resolver passed to `fork_for_session()`:
+
+```python
+def fork_for_session(self, fork_provider):
+    return type(self)(
+        backend=fork_provider(self.backend),
+        format=self.format,
+    )
+```
+
+Calling the resolver ensures every reference in one session points to the same
+session-local fork. Returning `self` is rejected because it would share resource
+ownership between sessions.
+
 ## Built-in ToolProviders
 
 Stirrup includes several ToolProviders:
@@ -147,6 +178,7 @@ Stirrup includes several ToolProviders:
 | `DockerCodeExecToolProvider` | `code_exec` | Docker container execution |
 | `E2BCodeExecToolProvider` | `code_exec` | E2B cloud sandbox |
 | `WebToolProvider` | `web_fetch`, `web_search` | Web tools with separate fetch/search clients |
+| `BrowserUseToolProvider` | browser automation tools | Managed browser session |
 | `ViewImageToolProvider` | `view_image` | View images from exec env |
 | `MCPToolProvider` | varies | MCP server tools |
 
@@ -165,7 +197,7 @@ agent = Agent(
     name="mixed_agent",
     tools=[
         CALCULATOR_TOOL,           # Regular tool (no lifecycle)
-        HTTPToolProvider(),        # Provider (has lifecycle)
+        HTTPToolProvider(),        # Provider (session-managed lifecycle)
         WebToolProvider(),         # Built-in provider
     ],
 )
@@ -176,8 +208,12 @@ agent = Agent(
 Handle setup/cleanup errors gracefully:
 
 ```python
-class RobustProvider:
-    has_lifecycle = True
+class RobustProvider(ToolProvider):
+    def __init__(self):
+        self._resource = None
+
+    def fork_for_session(self, fork_provider):
+        return type(self)()
 
     async def __aenter__(self) -> Tool:
         try:

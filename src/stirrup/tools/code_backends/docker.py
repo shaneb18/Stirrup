@@ -6,6 +6,7 @@ import os
 import shlex
 import shutil
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import ClassVar, Self
 
@@ -27,7 +28,7 @@ except ImportError as e:
 
 import logging
 
-from stirrup.core.models import Tool, ToolUseCountMetadata
+from stirrup.core.models import Tool, ToolProvider, ToolUseCountMetadata
 
 from .base import (
     SHELL_TIMEOUT,
@@ -159,6 +160,23 @@ class DockerCodeExecToolProvider(CodeExecToolProvider):
     def container_id(self) -> str | None:
         """Return the container short ID, or None if not started."""
         return self._container.short_id if self._container else None
+
+    def fork_for_session(
+        self,
+        fork_provider: Callable[[ToolProvider], ToolProvider],
+    ) -> Self:
+        """Reconstruct configuration without sharing Docker runtime handles."""
+        del fork_provider
+        return type(self)(
+            self._source,
+            is_dockerfile=self._is_dockerfile,
+            dockerfile_context=self._dockerfile_context,
+            working_dir=self._working_dir,
+            allowed_commands=list(self._allowed_commands) if self._allowed_commands is not None else None,
+            temp_base_dir=self._temp_base_dir,
+            env_vars=list(self._env_vars) if self._env_vars is not None else None,
+            shell_timeout=self._shell_timeout,
+        )
 
     @classmethod
     def from_image(

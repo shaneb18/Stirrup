@@ -119,6 +119,10 @@ class SlackLogger(AgentLoggerBase):
         self.run_metadata: dict[str, list[Any]] | None = None
         self.output_dir: str | None = None
 
+    def fork_for_session(self) -> Self:
+        """Create a session-local logger; output is already a shared logging sink."""
+        return type(self)()
+
     def __enter__(self) -> Self:
         model_str = f" ({self.model})" if self.model else ""
         logger.info("[%s] Session started%s, max_turns=%s", self.name, model_str, self.max_turns)

@@ -11,7 +11,7 @@ from itertools import chain, takewhile
 from pathlib import Path
 from time import perf_counter
 from types import TracebackType
-from typing import Annotated, Any, Self, overload
+from typing import Annotated, Any, overload
 
 import anyio
 from pydantic import BaseModel, Field, ValidationError
@@ -51,6 +51,8 @@ from stirrup.tools.finish import FinishParams as SimpleFinishParams
 from stirrup.utils.logging import AgentLogger, AgentLoggerBase
 
 _PARENT_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar("parent_depth", default=0)
+_ACTIVE_SIGINT_SESSION_COUNT = 0
+_ORIGINAL_SIGINT_HANDLER: Any = None
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +97,33 @@ __all__ = [
 ]
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _handle_interrupt_signal(_signum: int, _frame: object) -> None:
+    """Turn SIGINT into an exception so active sessions can cache on exit."""
+    raise KeyboardInterrupt("Agent interrupted - state will be cached")
+
+
+def _install_interrupt_handler() -> None:
+    """Install one process handler shared by all active root sessions."""
+    global _ACTIVE_SIGINT_SESSION_COUNT, _ORIGINAL_SIGINT_HANDLER
+
+    if _ACTIVE_SIGINT_SESSION_COUNT == 0:
+        _ORIGINAL_SIGINT_HANDLER = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _handle_interrupt_signal)
+    _ACTIVE_SIGINT_SESSION_COUNT += 1
+
+
+def _release_interrupt_handler() -> None:
+    """Restore the process handler when the final root session exits."""
+    global _ACTIVE_SIGINT_SESSION_COUNT, _ORIGINAL_SIGINT_HANDLER
+
+    if _ACTIVE_SIGINT_SESSION_COUNT <= 0:
+        return
+    _ACTIVE_SIGINT_SESSION_COUNT -= 1
+    if _ACTIVE_SIGINT_SESSION_COUNT == 0:
+        signal.signal(signal.SIGINT, _ORIGINAL_SIGINT_HANDLER)
+        _ORIGINAL_SIGINT_HANDLER = None
 
 
 def _num_turns_remaining_msg(number_of_turns_remaining: int) -> TurnWarningMessage:
@@ -462,7 +491,7 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
 
     @property
     def logger(self) -> AgentLoggerBase:
-        """The logger instance used by this agent."""
+        """The configured logger whose ``fork_for_session()`` supplies run contexts."""
         return self._logger
 
     def session(
@@ -473,8 +502,8 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
         resume: bool = False,
         clear_cache_on_success: bool = True,
         cache_on_interrupt: bool = True,
-    ) -> Self:
-        """Configure a session and return self for use as async context manager.
+    ) -> "SessionAgent[FinishParams, FinishMeta]":
+        """Create an isolated session for use as an async context manager.
 
         Args:
             output_dir: Directory to save output files from finish_params.paths
@@ -501,7 +530,10 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                                be registered from non-main threads.
 
         Returns:
-            Self, for use with `async with agent.session(...) as session:`
+            A fresh SessionAgent for use with
+            `async with agent.session(...) as session:`. Immutable agent
+            configuration, the LLM client, and static tools are shared; mutable
+            provider, logger, run, and cache state is isolated per session.
 
         Example:
             async with agent.session(output_dir="./output", input_files="data/*.csv") as session:
@@ -509,24 +541,19 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
 
         Note:
             Multiple concurrent sessions from the same Agent instance are supported.
-            Each session maintains isolated state via ContextVar.
+            Each call returns a fresh SessionAgent and binds its resource graph
+            through a ContextVar while the context is active.
 
         """
-        self._pending_output_dir = Path(output_dir) if output_dir else None
-        self._pending_input_files = input_files
-        self._pending_skills_dir = Path(skills_dir) if skills_dir else None
-        self._resume = resume
-        self._clear_cache_on_success = clear_cache_on_success
-        self._cache_on_interrupt = cache_on_interrupt
-        return self
-
-    def _handle_interrupt(self, _signum: int, _frame: object) -> None:
-        """Handle SIGINT to ensure caching before exit.
-
-        Converts the signal to a KeyboardInterrupt exception so that __aexit__
-        is properly called and can cache the state before cleanup.
-        """
-        raise KeyboardInterrupt("Agent interrupted - state will be cached")
+        return SessionAgent.from_agent(
+            self,
+            output_dir=output_dir,
+            input_files=input_files,
+            skills_dir=skills_dir,
+            resume=resume,
+            clear_cache_on_success=clear_cache_on_success,
+            cache_on_interrupt=cache_on_interrupt,
+        )
 
     def _resolve_input_files(self, input_files: str | Path | list[str | Path]) -> list[Path]:
         """Resolve input file paths, expanding globs and normalizing to Path objects.
@@ -739,10 +766,12 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
     async def __aenter__(self) -> "SessionAgent[FinishParams, FinishMeta]":
         """Enter session context: set up tools, logging, and resources.
 
-        Returns a SessionAgent wrapping this agent's state, providing access to
-        both static tools and ToolProvider-created tools. The SessionAgent shares
-        this agent's __dict__, so state changes are visible to __aexit__.
+        Returns this isolated SessionAgent after its ToolProviders have been
+        initialized.
         """
+        if not isinstance(self, SessionAgent):
+            raise RuntimeError("Use `async with agent.session(...)` to enter an Agent session")
+
         exit_stack = AsyncExitStack()
         await exit_stack.__aenter__()
 
@@ -759,13 +788,21 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
             depth=current_depth,
             logger=self._logger,
         )
-        _SESSION_STATE.set(state)
+        self._session_state = state
+        self._session_state_token = _SESSION_STATE.set(state)
+        logger_entered = False
 
         try:
             # === TWO-PASS TOOL INITIALIZATION ===
             # First pass initializes CodeExecToolProvider so that dependent tools
             # (like ViewImageToolProvider) can access state.exec_env in second pass.
             active_tools: list[Tool] = []
+            code_exec_providers = [tool for tool in self._tools if isinstance(tool, CodeExecToolProvider)]
+            if len(code_exec_providers) > 1:
+                raise ValueError(
+                    f"Agent can only have one CodeExecToolProvider, found {len(code_exec_providers)}: "
+                    f"{[type(provider).__name__ for provider in code_exec_providers]}"
+                )
 
             # Check if we should share parent's exec_env (subagent with share_parent_exec_env=True)
             should_share_exec_env = (
@@ -793,14 +830,7 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                 code_exec_tool = state.exec_env.get_code_exec_tool()
                 active_tools.append(code_exec_tool)
             else:
-                # OWNED EXEC ENV: Initialize our own CodeExecToolProvider (at most one allowed)
-                code_exec_providers = [t for t in self._tools if isinstance(t, CodeExecToolProvider)]
-                if len(code_exec_providers) > 1:
-                    raise ValueError(
-                        f"Agent can only have one CodeExecToolProvider, found {len(code_exec_providers)}: "
-                        f"{[type(p).__name__ for p in code_exec_providers]}"
-                    )
-
+                # OWNED EXEC ENV: Initialize our own CodeExecToolProvider.
                 if code_exec_providers:
                     provider = code_exec_providers[0]
                     result = await exit_stack.enter_async_context(provider)
@@ -916,7 +946,7 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                     state.skills_metadata = load_skills_metadata(skills_path)
                     logger.debug("[%s __aenter__] Loaded %d skills", self._name, len(state.skills_metadata))
                 self._pending_skills_dir = None  # Clear pending state
-            elif parent_state and parent_state.skills_metadata:
+            elif current_depth > 0 and parent_state and parent_state.skills_metadata:
                 # Sub-agent: inherit skills from parent
                 state.skills_metadata = parent_state.skills_metadata
                 logger.debug("[%s __aenter__] Inherited %d skills from parent", self._name, len(state.skills_metadata))
@@ -929,18 +959,29 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
             self._logger.name = self._name
             self._logger.model = self._client.model_slug
             self._logger.max_turns = self._max_turns
-            # depth is already set (0 for main agent, passed in for sub-agents)
+            self._logger.depth = current_depth
             self._logger.__enter__()
+            logger_entered = True
 
             # Set up signal handler for graceful caching on interrupt (root agent only)
             if current_depth == 0 and self._cache_on_interrupt:
-                self._original_sigint = signal.getsignal(signal.SIGINT)
-                signal.signal(signal.SIGINT, self._handle_interrupt)
+                _install_interrupt_handler()
+                self._interrupt_handler_installed = True
 
-            return SessionAgent.from_agent(self)
+            return self
 
-        except Exception:
-            await exit_stack.__aexit__(None, None, None)
+        except BaseException as exc:
+            try:
+                if logger_entered:
+                    self._logger.__exit__(type(exc), exc, exc.__traceback__)
+            finally:
+                try:
+                    await exit_stack.__aexit__(type(exc), exc, exc.__traceback__)
+                finally:
+                    if self._session_state_token is not None:
+                        _SESSION_STATE.reset(self._session_state_token)
+                        self._session_state_token = None
+                    self._session_state = None
             raise
 
     async def __aexit__(
@@ -955,7 +996,9 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
         - Root agent (depth=0): Saves files to local filesystem output_dir
         - Subagent (depth>0): Transfers files to parent's exec env at output_dir path
         """
-        state = _SESSION_STATE.get()
+        state = self._session_state
+        if state is None:
+            raise RuntimeError("Agent session is not active")
 
         try:
             # Cache state on non-success exit (only at root level)
@@ -1065,26 +1108,32 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                                 state.depth,
                             )
         finally:
-            # Restore original signal handler (root agent only)
-            if hasattr(self, "_original_sigint"):
-                signal.signal(signal.SIGINT, self._original_sigint)
-                del self._original_sigint
+            try:
+                # Restore the process signal handler after the final overlapping
+                # root session exits.
+                if self._interrupt_handler_installed:
+                    _release_interrupt_handler()
+                    self._interrupt_handler_installed = False
+            finally:
+                try:
+                    # Exit logger context.
+                    self._logger.finish_params = self._last_finish_params
+                    self._logger.run_metadata = self._last_run_metadata
+                    self._logger.output_dir = str(state.output_dir) if state.output_dir else None
+                    self._logger.__exit__(exc_type, exc_val, exc_tb)
+                finally:
+                    # Reset active tools to static-only (remove session-initialized tools).
+                    self._active_tools = {tool.name: tool for tool in self._tools if isinstance(tool, Tool)}
+                    self._active_tools.update(self._finish_tools)
 
-            # Exit logger context
-            self._logger.finish_params = self._last_finish_params
-            self._logger.run_metadata = self._last_run_metadata
-            self._logger.output_dir = str(state.output_dir) if state.output_dir else None
-            self._logger.__exit__(exc_type, exc_val, exc_tb)
-
-            # Reset active tools to static-only (remove session-initialized tools)
-            self._active_tools = {}
-            for tool in self._tools:
-                if isinstance(tool, Tool):
-                    self._active_tools[tool.name] = tool
-            self._active_tools.update(self._finish_tools)
-
-            # Cleanup all async resources
-            await state.exit_stack.__aexit__(exc_type, exc_val, exc_tb)
+                    try:
+                        # Cleanup this session's async resources.
+                        await state.exit_stack.__aexit__(exc_type, exc_val, exc_tb)
+                    finally:
+                        if self._session_state_token is not None:
+                            _SESSION_STATE.reset(self._session_state_token)
+                            self._session_state_token = None
+                        self._session_state = None
 
     async def run_tool(self, tool_call: ToolCall, run_metadata: dict[str, list[Any]]) -> ToolMessage:
         """Execute a single tool call with error handling for invalid JSON/arguments.
@@ -1551,18 +1600,18 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
             parent_depth = _PARENT_DEPTH.get()
             sub_agent_depth = parent_depth + 1
 
-            # Save parent's session state so we can restore it after subagent completes
-            # This ensures sibling subagents see the parent's state, not a previous sibling's stale state
-            parent_session_state = _SESSION_STATE.get(None)
+            # Snapshot the surrounding state for lifecycle diagnostics. The child
+            # session owns restoration through its ContextVar token.
+            pre_session_state_snapshot = _SESSION_STATE.get(None)
             logger.debug(
                 "[%s] PRE-SESSION: _SESSION_STATE=%s, exec_env=%s, exec_env._temp_dir=%s",
                 agent.name,
-                id(parent_session_state) if parent_session_state else None,
-                type(parent_session_state.exec_env).__name__
-                if parent_session_state and parent_session_state.exec_env
+                id(pre_session_state_snapshot) if pre_session_state_snapshot else None,
+                type(pre_session_state_snapshot.exec_env).__name__
+                if pre_session_state_snapshot and pre_session_state_snapshot.exec_env
                 else None,
-                getattr(parent_session_state.exec_env, "_temp_dir", "N/A")
-                if parent_session_state and parent_session_state.exec_env
+                getattr(pre_session_state_snapshot.exec_env, "_temp_dir", "N/A")
+                if pre_session_state_snapshot and pre_session_state_snapshot.exec_env
                 else None,
             )
 
@@ -1582,9 +1631,6 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                     output_dir=".",  # Path in parent's exec env
                     input_files=list(params.input_files) if params.input_files else None,  # ty: ignore[invalid-argument-type]
                 ) as agent_session:
-                    # Override logger depth for proper indentation in console output
-                    agent_session._logger.depth = sub_agent_depth  # noqa: SLF001
-
                     finish_params, msg_history, run_metadata = await agent_session.run(init_msgs)
 
                     # Extract the last assistant message with actual content (not just tool calls)
@@ -1648,25 +1694,24 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                     metadata=error_metadata,
                 )
             finally:
-                # DEBUG: Log SESSION_STATE after subagent session
-                post_session_state = _SESSION_STATE.get(None)
+                # Snapshot the restored surrounding state for lifecycle diagnostics.
+                post_session_state_snapshot = _SESSION_STATE.get(None)
                 logger.debug(
                     "[%s] POST-SESSION: _SESSION_STATE=%s, exec_env=%s, exec_env._temp_dir=%s",
                     agent.name,
-                    id(post_session_state) if post_session_state else None,
-                    type(post_session_state.exec_env).__name__
-                    if post_session_state and post_session_state.exec_env
+                    id(post_session_state_snapshot) if post_session_state_snapshot else None,
+                    type(post_session_state_snapshot.exec_env).__name__
+                    if post_session_state_snapshot and post_session_state_snapshot.exec_env
                     else None,
-                    getattr(post_session_state.exec_env, "_temp_dir", "N/A")
-                    if post_session_state and post_session_state.exec_env
+                    getattr(post_session_state_snapshot.exec_env, "_temp_dir", "N/A")
+                    if post_session_state_snapshot and post_session_state_snapshot.exec_env
                     else None,
                 )
 
                 # Restore parent's depth
                 _PARENT_DEPTH.reset(prev_depth)
-                # Restore parent's session state so next sibling subagent sees it
-                if parent_session_state is not None:
-                    _SESSION_STATE.set(parent_session_state)
+                # The subagent session resets its ContextVar token on exit, so
+                # the parent state is already current here.
 
         return Tool[SubAgentParams, SubAgentMetadata](
             name=self._name,
@@ -1680,9 +1725,10 @@ class SessionAgent[FinishParams: BaseModel, FinishMeta](Agent[FinishParams, Fini
     """Agent running inside an active session with full tool access.
 
     Returned by ``async with agent.session(...) as session``. A SessionAgent
-    shares its ``__dict__`` with the parent Agent, so it has the same
-    configuration and state. The key difference is that ToolProvider-created
-    tools have been initialized and are available in ``_active_tools``.
+    shares immutable configuration, the LLM client, and static tool definitions
+    with its parent Agent. ToolProvider instances, logger state, active tools,
+    run results, cache state, and resource lifecycle are copied or reset for
+    each session.
 
     ``Agent.run()`` raises ``RuntimeError`` when ToolProviders are present
     but the caller is not a SessionAgent. This makes the invalid state
@@ -1691,8 +1737,104 @@ class SessionAgent[FinishParams: BaseModel, FinishMeta](Agent[FinishParams, Fini
     """
 
     @classmethod
-    def from_agent(cls, agent: Agent[FinishParams, FinishMeta]) -> "SessionAgent[FinishParams, FinishMeta]":
-        """Create a SessionAgent sharing the given Agent's ``__dict__``."""
-        sa: SessionAgent[FinishParams, FinishMeta] = object.__new__(cls)
-        sa.__dict__ = agent.__dict__
-        return sa
+    def from_agent(
+        cls,
+        agent: Agent[FinishParams, FinishMeta],
+        *,
+        output_dir: Path | str | None = None,
+        input_files: str | Path | list[str | Path] | None = None,
+        skills_dir: Path | str | None = None,
+        resume: bool = False,
+        clear_cache_on_success: bool = True,
+        cache_on_interrupt: bool = True,
+    ) -> "SessionAgent[FinishParams, FinishMeta]":
+        """Create a SessionAgent with dedicated mutable runtime state."""
+        provider_copies: dict[int, ToolProvider] = {}
+        parent_state = _SESSION_STATE.get(None)
+        parent_exec_env = parent_state.exec_env if parent_state is not None else None
+        if agent._share_parent_exec_env and _PARENT_DEPTH.get() > 0 and parent_exec_env is not None:  # noqa: SLF001
+            # Resolve the configured child exec provider to the active parent fork
+            # before forking dependent providers. This keeps every provider link in
+            # the shared child graph on the borrowed exec environment and avoids
+            # creating an unused child exec fork.
+            provider_copies.update(
+                {
+                    id(tool): parent_exec_env
+                    for tool in agent._tools  # noqa: SLF001
+                    if isinstance(tool, CodeExecToolProvider)
+                }
+            )
+        providers_being_forked: set[int] = set()
+
+        def fork_provider(provider: ToolProvider) -> ToolProvider:
+            provider_id = id(provider)
+            existing = provider_copies.get(provider_id)
+            if existing is not None:
+                return existing
+            if provider_id in providers_being_forked:
+                raise ValueError(f"Cyclic ToolProvider session-fork dependency involving {type(provider).__name__}")
+
+            providers_being_forked.add(provider_id)
+            try:
+                forked = provider.fork_for_session(fork_provider)
+            finally:
+                providers_being_forked.remove(provider_id)
+            if not isinstance(forked, ToolProvider):
+                raise TypeError(
+                    f"{type(provider).__name__}.fork_for_session() returned {type(forked).__name__}, "
+                    "expected ToolProvider"
+                )
+            if forked is provider:
+                raise ValueError(
+                    f"{type(provider).__name__}.fork_for_session() returned the configured provider; "
+                    "each session must own a distinct provider instance"
+                )
+            provider_copies[provider_id] = forked
+            return forked
+
+        session_tools: list[Tool | ToolProvider] = [
+            fork_provider(tool) if isinstance(tool, ToolProvider) else tool
+            for tool in agent._tools  # noqa: SLF001
+        ]
+
+        forked_logger = agent._logger.fork_for_session()  # noqa: SLF001
+        if not isinstance(forked_logger, AgentLoggerBase):
+            raise TypeError(
+                f"{type(agent._logger).__name__}.fork_for_session() returned "  # noqa: SLF001
+                f"{type(forked_logger).__name__}, expected AgentLoggerBase"
+            )
+        if forked_logger is agent._logger:  # noqa: SLF001
+            raise ValueError(
+                f"{type(agent._logger).__name__}.fork_for_session() returned the configured logger; "  # noqa: SLF001
+                "each session must own a distinct logger context"
+            )
+        forked_logger.finish_params = None
+        forked_logger.run_metadata = None
+        forked_logger.output_dir = None
+
+        session = cls(
+            client=agent._client,  # noqa: SLF001
+            name=agent._name,  # noqa: SLF001
+            max_turns=agent._max_turns,  # noqa: SLF001
+            system_prompt=agent._system_prompt,  # noqa: SLF001
+            tools=session_tools,
+            finish_tool=list(agent._finish_tools.values()),  # noqa: SLF001
+            context_summarization_cutoff=agent._context_summarization_cutoff,  # noqa: SLF001
+            turns_remaining_warning_threshold=agent._turns_remaining_warning_threshold,  # noqa: SLF001
+            run_sync_in_thread=agent._run_sync_in_thread,  # noqa: SLF001
+            text_only_tool_responses=agent._text_only_tool_responses,  # noqa: SLF001
+            block_successive_assistant_messages=agent._block_successive_assistant_messages,  # noqa: SLF001
+            recover_from_context_overflow=agent._recover_from_context_overflow,  # noqa: SLF001
+            share_parent_exec_env=agent._share_parent_exec_env,  # noqa: SLF001
+            logger=forked_logger,
+        )
+        session._pending_output_dir = Path(output_dir) if output_dir else None
+        session._pending_input_files = list(input_files) if isinstance(input_files, list) else input_files
+        session._pending_skills_dir = Path(skills_dir) if skills_dir else None
+        session._resume = resume
+        session._clear_cache_on_success = clear_cache_on_success
+        session._cache_on_interrupt = cache_on_interrupt
+        session._session_state = None
+        session._session_state_token: contextvars.Token[SessionState] | None = None
+        session._interrupt_handler_installed = False
+        return session

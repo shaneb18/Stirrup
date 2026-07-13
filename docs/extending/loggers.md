@@ -8,6 +8,7 @@ All loggers must implement the [`AgentLoggerBase`][stirrup.utils.logging.AgentLo
 
 | Method | Purpose |
 |--------|---------|
+| `fork_for_session` | Build isolated per-run context while retaining intentional aggregation sinks |
 | `__enter__` | Called when agent session starts |
 | `__exit__` | Called when agent session ends |
 | `on_step` | Called after each agent step with progress stats |
@@ -30,6 +31,9 @@ from stirrup.utils.logging import AgentLoggerBase
 class MinimalLogger(AgentLoggerBase):
     """Minimal logger that prints step summaries."""
 
+    def fork_for_session(self):
+        return type(self)()
+
     def __enter__(self):
         print(f"Starting agent: {self.name}")
         return self
@@ -42,7 +46,48 @@ class MinimalLogger(AgentLoggerBase):
 
     def on_step(self, turn, total_tools, input_tokens, output_tokens):
         print(f"Turn {turn}: {total_tools} tools, {input_tokens + output_tokens} tokens")
+
+    def assistant_message(self, turn, max_turns, assistant_message):
+        print(f"Assistant {turn}/{max_turns}: {assistant_message.content}")
+
+    def user_message(self, user_message):
+        print(f"User: {user_message.content}")
+
+    def task_message(self, task):
+        print(f"Task: {task}")
+
+    def tool_result(self, tool_message):
+        print(f"Tool {tool_message.name}: {tool_message.content}")
+
+    def context_summarization_start(self, pct_used, cutoff):
+        print(f"Summarizing context at {pct_used:.0%} used (cutoff {cutoff:.0%})")
+
+    def context_summarization_complete(self, summary, bridge):
+        print(f"Context summarized: {summary}\n{bridge}")
+
+    def _log(self, level, message, *args):
+        rendered = message % args if args else message
+        print(f"{level}: {rendered}")
+
+    def debug(self, message, *args):
+        self._log("DEBUG", message, *args)
+
+    def info(self, message, *args):
+        self._log("INFO", message, *args)
+
+    def warning(self, message, *args):
+        self._log("WARNING", message, *args)
+
+    def error(self, message, *args):
+        self._log("ERROR", message, *args)
 ```
+
+If you subclass the built-in `AgentLogger` and add configuration, implement
+`fork_for_session()` explicitly. Its inherited implementation rejects subclasses
+rather than constructing an instance that is missing subclass state.
+
+The focused examples below inherit `MinimalLogger`'s complete default handlers
+and override only the lifecycle or event behavior they demonstrate.
 
 ## File Logger
 
@@ -50,9 +95,10 @@ class MinimalLogger(AgentLoggerBase):
 import json
 from pathlib import Path
 from datetime import datetime
+from uuid import uuid4
 
 
-class FileLogger(AgentLoggerBase):
+class FileLogger(MinimalLogger):
     """Logger that writes to a JSON file."""
 
     def __init__(self, log_dir: str = "./logs"):
@@ -60,10 +106,14 @@ class FileLogger(AgentLoggerBase):
         self.log_file: Path | None = None
         self.steps: list[dict] = []
 
+    def fork_for_session(self):
+        # log_file and steps are fresh on the reconstructed logger.
+        return type(self)(log_dir=str(self.log_dir))
+
     def __enter__(self):
         self.log_dir.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.log_file = self.log_dir / f"{self.name}_{timestamp}.json"
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        self.log_file = self.log_dir / f"{self.name}_{timestamp}_{uuid4().hex}.json"
         self.steps = []
 
         # Write initial entry
@@ -130,12 +180,16 @@ class RunMetrics:
         return self.total_input_tokens + self.total_output_tokens
 
 
-class MetricsLogger(AgentLoggerBase):
+class MetricsLogger(MinimalLogger):
     """Logger that collects metrics for analysis."""
 
-    def __init__(self):
+    def __init__(self, runs: list[RunMetrics] | None = None):
         self.metrics: RunMetrics | None = None
-        self._runs: list[RunMetrics] = []
+        self._runs = runs if runs is not None else []
+
+    def fork_for_session(self):
+        # metrics is per-run; _runs is the intentional caller-owned sink.
+        return type(self)(runs=self._runs)
 
     def __enter__(self):
         import time
@@ -176,9 +230,10 @@ class MetricsLogger(AgentLoggerBase):
 
 ```python
 from collections.abc import Callable
+from typing import Any
 
 
-class CallbackLogger(AgentLoggerBase):
+class CallbackLogger(MinimalLogger):
     """Logger that invokes callbacks on events."""
 
     def __init__(
@@ -190,6 +245,14 @@ class CallbackLogger(AgentLoggerBase):
         self._on_start = on_start
         self._on_end = on_end
         self._on_step_callback = on_step_callback
+
+    def fork_for_session(self):
+        # Callbacks are intentional external sinks; per-run fields live on the fork.
+        return type(self)(
+            on_start=self._on_start,
+            on_end=self._on_end,
+            on_step_callback=self._on_step_callback,
+        )
 
     def __enter__(self):
         if self._on_start:
@@ -228,14 +291,29 @@ async with agent.session() as session:
 print(metrics_logger.get_summary())
 ```
 
+`Agent.session()` calls `fork_for_session()` to obtain an explicit per-run logger
+context. Reconstruct mutable task labels, child loggers, file handles, buffers,
+and counters for every fork. Deliberately pass through caller-owned sinks such as
+`MetricsLogger._runs` or callbacks so results remain observable on the logger
+supplied to the Agent. Returning `self` is rejected.
+
+Do not use a blanket shallow or deep copy: shallow copies alias nested run state,
+while deep copies can duplicate locks, clients, and output sinks that should not
+be copied. Custom sinks used from multiple threads should provide their own
+synchronization.
+
 ## Combining Loggers
 
 ```python
-class CompositeLogger(AgentLoggerBase):
+class CompositeLogger(MinimalLogger):
     """Logger that delegates to multiple loggers."""
 
     def __init__(self, *loggers: AgentLoggerBase):
         self._loggers = loggers
+
+    def fork_for_session(self):
+        # Fork every child so their task/finish context cannot cross-tag runs.
+        return type(self)(*(logger.fork_for_session() for logger in self._loggers))
 
     def __enter__(self):
         for logger in self._loggers:
@@ -251,11 +329,45 @@ class CompositeLogger(AgentLoggerBase):
         for logger in self._loggers:
             logger.finish_params = self.finish_params
             logger.run_metadata = self.run_metadata
+            logger.output_dir = self.output_dir
             logger.__exit__(exc_type, exc_val, exc_tb)
 
     def on_step(self, turn, total_tools, input_tokens, output_tokens):
+        self._delegate("on_step", turn, total_tools, input_tokens, output_tokens)
+
+    def assistant_message(self, turn, max_turns, assistant_message):
+        self._delegate("assistant_message", turn, max_turns, assistant_message)
+
+    def user_message(self, user_message):
+        self._delegate("user_message", user_message)
+
+    def task_message(self, task):
+        self._delegate("task_message", task)
+
+    def tool_result(self, tool_message):
+        self._delegate("tool_result", tool_message)
+
+    def context_summarization_start(self, pct_used, cutoff):
+        self._delegate("context_summarization_start", pct_used, cutoff)
+
+    def context_summarization_complete(self, summary, bridge):
+        self._delegate("context_summarization_complete", summary, bridge)
+
+    def debug(self, message, *args):
+        self._delegate("debug", message, *args)
+
+    def info(self, message, *args):
+        self._delegate("info", message, *args)
+
+    def warning(self, message, *args):
+        self._delegate("warning", message, *args)
+
+    def error(self, message, *args):
+        self._delegate("error", message, *args)
+
+    def _delegate(self, method, *args):
         for logger in self._loggers:
-            logger.on_step(turn, total_tools, input_tokens, output_tokens)
+            getattr(logger, method)(*args)
 
 
 # Use multiple loggers
@@ -275,8 +387,11 @@ agent = Agent(
 The `depth` property indicates nesting level:
 
 ```python
-class IndentedLogger(AgentLoggerBase):
+class IndentedLogger(MinimalLogger):
     """Logger that indents output based on sub-agent depth."""
+
+    def fork_for_session(self):
+        return type(self)()
 
     def __enter__(self):
         indent = "  " * self.depth

@@ -13,9 +13,7 @@ from stirrup.core.cache import CacheState
 from stirrup.core.exceptions import ContextOverflowError
 from stirrup.core.models import (
     AssistantMessage,
-    ChatMessage,
     ImageContentBlock,
-    LLMClient,
     SummaryMessage,
     SystemMessage,
     TokenUsage,
@@ -28,31 +26,7 @@ from stirrup.core.models import (
 )
 from stirrup.tools.finish import SIMPLE_FINISH_TOOL, FinishParams
 
-
-class MockLLMClient(LLMClient):
-    """Mock LLM client for testing."""
-
-    def __init__(self, responses: list[AssistantMessage | Exception], max_tokens: int = 100_000) -> None:
-        self.responses = responses
-        self.call_count = 0
-        self._max_tokens = max_tokens
-        self.tools_seen: list[dict[str, Tool]] = []
-
-    @property
-    def model_slug(self) -> str:
-        return "mock-model"
-
-    @property
-    def max_tokens(self) -> int:
-        return self._max_tokens
-
-    async def generate(self, messages: list[ChatMessage], tools: dict[str, Tool]) -> AssistantMessage:  # noqa: ARG002
-        self.tools_seen.append(tools)
-        response = self.responses[self.call_count]
-        self.call_count += 1
-        if isinstance(response, Exception):
-            raise response
-        return response
+from .agent_test_helpers import MockLLMClient
 
 
 def _sample_png_block() -> ImageContentBlock:
@@ -193,19 +167,26 @@ async def test_failed_or_invalid_finish_allows_later_tool_calls(
         ],
         token_usage=TokenUsage(),
     )
-    code_exec = LocalCodeExecToolProvider(temp_base_dir=tmp_path)
     agent = Agent(
         client=MockLLMClient([response]),
         name="test-agent",
         max_turns=1,
-        tools=[code_exec],
+        tools=[LocalCodeExecToolProvider(temp_base_dir=tmp_path)],
     )
 
     async with agent.session() as session:
-        finish_params, _history, _ = await session.run([UserMessage(content="Test task")])
-        assert await code_exec.file_exists("recovery.txt")
+        finish_params, history, _ = await session.run([UserMessage(content="Test task")])
+
+    recovery_results = [
+        message
+        for group in history
+        for message in group
+        if isinstance(message, ToolMessage) and message.tool_call_id == "call_recover"
+    ]
 
     assert finish_params is None
+    assert len(recovery_results) == 1
+    assert recovery_results[0].success
 
 
 async def test_agent_max_turns() -> None:

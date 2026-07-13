@@ -28,7 +28,7 @@ Requires the optional `mcp` dependency:
     pip install stirrup[mcp]
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from types import TracebackType
@@ -247,6 +247,17 @@ class MCPToolProvider(ToolProvider):
         self._servers: dict[str, ClientSession] = {}
         self._tools: dict[str, list[dict[str, Any]]] = {}
         self._exit_stack: AsyncExitStack | None = None
+
+    def fork_for_session(
+        self,
+        fork_provider: Callable[[ToolProvider], ToolProvider],
+    ) -> Self:
+        """Reconstruct configuration without sharing MCP sessions or stacks."""
+        del fork_provider
+        return type(self)(
+            config=MCPConfig.model_validate(self._config.model_dump(by_alias=True)),
+            server_names=list(self._server_names) if self._server_names is not None else None,
+        )
 
     @classmethod
     def from_config(cls, config_path: Path | str, server_names: list[str] | None = None) -> Self:

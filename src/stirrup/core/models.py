@@ -551,6 +551,12 @@ class ToolProvider(ABC):
 
     Example:
         class MyToolProvider(ToolProvider):
+            def __init__(self, timeout: float = 30.0):
+                self.timeout = timeout
+
+            def fork_for_session(self, fork_provider):
+                return type(self)(timeout=self.timeout)
+
             async def __aenter__(self) -> Tool | list[Tool]:
                 # Setup resources and return tool(s)
                 return self._create_tool()
@@ -559,6 +565,24 @@ class ToolProvider(ABC):
 
     Agent automatically manages ToolProvider lifecycle via its session() context.
     """
+
+    def fork_for_session(
+        self,
+        fork_provider: Callable[["ToolProvider"], "ToolProvider"],
+    ) -> Self:
+        """Return a new provider that exclusively owns one session's runtime state.
+
+        Implementations must reconstruct configuration deliberately instead of
+        copying live clients, connections, containers, locks, or other resource
+        wrappers. If a provider references another provider, pass that reference
+        through ``fork_provider`` so the cloned session graph preserves the link.
+        Caller-owned observation or coordination sinks may be shared intentionally.
+        """
+        del fork_provider
+        raise NotImplementedError(
+            f"{type(self).__name__}.fork_for_session() must return a session-local provider. "
+            "See the custom ToolProvider documentation."
+        )
 
     @abstractmethod
     async def __aenter__(self) -> "Tool | list[Tool]":

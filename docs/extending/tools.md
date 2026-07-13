@@ -7,7 +7,7 @@ This guide covers advanced patterns for creating sophisticated tools.
 ```python
 import httpx
 from pydantic import BaseModel, Field
-from stirrup import Tool, ToolResult, ToolUseCountMetadata
+from stirrup import Tool, ToolProvider, ToolResult, ToolUseCountMetadata
 
 
 class WeatherParams(BaseModel):
@@ -15,14 +15,16 @@ class WeatherParams(BaseModel):
     units: str = Field(default="celsius", description="Temperature units")
 
 
-class WeatherToolProvider:
-    """Weather tool with shared HTTP client."""
-
-    has_lifecycle = True
+class WeatherToolProvider(ToolProvider):
+    """Weather tool with one HTTP client per session."""
 
     def __init__(self, api_key: str):
         self.api_key = api_key
         self._client: httpx.AsyncClient | None = None
+
+    def fork_for_session(self, fork_provider):
+        # api_key is configuration; the HTTP client belongs to the new fork.
+        return type(self)(api_key=self.api_key)
 
     async def __aenter__(self) -> Tool:
         self._client = httpx.AsyncClient(
@@ -51,18 +53,21 @@ class WeatherToolProvider:
     async def __aexit__(self, *args):
         if self._client:
             await self._client.aclose()
+            self._client = None
 ```
 
 ## Tools with State
 
 ```python
-class ConversationMemoryProvider:
-    """Tool that remembers context across calls."""
-
-    has_lifecycle = True
+class ConversationMemoryProvider(ToolProvider):
+    """Tool that remembers context across calls in one session."""
 
     def __init__(self):
         self._memories: list[str] = []
+
+    def fork_for_session(self, fork_provider):
+        # Memory is run state, so every session starts with an empty list.
+        return type(self)()
 
     async def __aenter__(self) -> list[Tool]:
         return [self._create_remember_tool(), self._create_recall_tool()]

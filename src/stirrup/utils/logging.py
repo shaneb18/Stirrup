@@ -223,6 +223,18 @@ class AgentLoggerBase(ABC):
     run_metadata: dict[str, list[Any]] | None
     output_dir: str | None
 
+    def fork_for_session(self) -> Self:
+        """Return a logger context with session-local mutable run state.
+
+        Implementations should reconstruct per-run context and may deliberately
+        retain caller-owned aggregation sinks so results remain observable on
+        the logger configured on the Agent.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__}.fork_for_session() must return a session-local logger. "
+            "See the custom logger documentation."
+        )
+
     @abstractmethod
     def __enter__(self) -> Self:
         """Enter logging context. Called when agent session starts."""
@@ -348,6 +360,11 @@ class AgentLogger(AgentLoggerBase):
             show_spinner: Whether to show a spinner while agent runs (only for depth=0)
             level: Logging level (default: INFO)
         """
+        self._initialize(show_spinner=show_spinner, level=level)
+        self._configure_logging()
+
+    def _initialize(self, *, show_spinner: bool, level: int) -> None:
+        """Initialize configuration and fresh run state."""
         # Properties set by Agent before __enter__
         self.name: str = "agent"
         self.model: str | None = None
@@ -370,8 +387,12 @@ class AgentLogger(AgentLoggerBase):
         self._output_tokens = 0
         self._live: Live | None = None
 
-        # Configure rich logging on first logger creation
-        self._configure_logging()
+    @classmethod
+    def _for_session(cls, *, show_spinner: bool, level: int) -> Self:
+        """Build session-local state without changing process logging."""
+        logger = cls.__new__(cls)
+        cls._initialize(logger, show_spinner=show_spinner, level=level)
+        return logger
 
     def _configure_logging(self) -> None:
         """Configure rich logging with agent-aware formatting."""
@@ -426,6 +447,17 @@ class AgentLogger(AgentLoggerBase):
             "courlan",
         ]:
             logging.getLogger(name).setLevel(logging.ERROR)
+
+    def fork_for_session(self) -> Self:
+        """Create fresh run state without reconfiguring process logging."""
+        if type(self) is not AgentLogger:
+            raise NotImplementedError(
+                f"{type(self).__name__} must implement fork_for_session() to preserve its custom configuration"
+            )
+        return self._for_session(
+            show_spinner=self._show_spinner,
+            level=self._level,
+        )
 
     def _get_indent(self) -> str:
         """Get indentation string based on current agent depth."""

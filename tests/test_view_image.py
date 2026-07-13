@@ -285,8 +285,10 @@ class TestViewImageToolProvider:
                 pass
 
     async def test_multiple_exec_env_raises_error(self) -> None:
-        """Test that multiple CodeExecToolProviders raise ValueError."""
+        """Reject multiple CodeExecToolProviders for root and shared sessions."""
         from stirrup import Agent
+        from stirrup.constants import DEFAULT_FINISH_TOOL_NAME
+        from stirrup.core.models import AssistantMessage, TokenUsage, ToolCall
         from stirrup.tools import LocalCodeExecToolProvider
         from tests.test_agent import MockLLMClient
 
@@ -303,3 +305,45 @@ class TestViewImageToolProvider:
         with pytest.raises(ValueError, match="can only have one CodeExecToolProvider"):
             async with agent.session():
                 pass
+
+        shared_child = Agent(
+            client=MockLLMClient(
+                [
+                    AssistantMessage(
+                        content="done",
+                        tool_calls=[
+                            ToolCall(
+                                name=DEFAULT_FINISH_TOOL_NAME,
+                                arguments='{"reason": "done", "paths": []}',
+                                tool_call_id="finish-shared-child",
+                            )
+                        ],
+                        token_usage=TokenUsage(),
+                    )
+                ]
+            ),
+            name="shared_child",
+            tools=[
+                LocalCodeExecToolProvider(),
+                LocalCodeExecToolProvider(),
+            ],
+            share_parent_exec_env=True,
+        )
+        parent = Agent(
+            client=MockLLMClient([]),
+            name="parent",
+            tools=[LocalCodeExecToolProvider(), shared_child.to_tool()],
+        )
+
+        async with parent.session(cache_on_interrupt=False) as parent_session:
+            result = await parent_session.run_tool(
+                ToolCall(
+                    name=shared_child.name,
+                    arguments='{"task": "run"}',
+                    tool_call_id="run-shared-child",
+                ),
+                {},
+            )
+
+        assert not result.success
+        assert "can only have one CodeExecToolProvider" in str(result.content)

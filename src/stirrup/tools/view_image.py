@@ -1,5 +1,8 @@
 """View image tool provider for execution environments."""
 
+from collections.abc import Callable
+from typing import Self
+
 from stirrup.core.models import Tool, ToolProvider, ToolUseCountMetadata
 from stirrup.tools.code_backends.base import CodeExecToolProvider, ViewImageParams
 
@@ -49,6 +52,19 @@ class ViewImageToolProvider(ToolProvider):
         self._exec_env = exec_env
         self._name = name
         self._description = description
+
+    def fork_for_session(
+        self,
+        fork_provider: Callable[[ToolProvider], ToolProvider],
+    ) -> Self:
+        """Rebuild configuration and preserve an explicit provider link."""
+        exec_env = None
+        if self._exec_env is not None:
+            forked_exec_env = fork_provider(self._exec_env)
+            if not isinstance(forked_exec_env, CodeExecToolProvider):
+                raise TypeError("ViewImageToolProvider requires a CodeExecToolProvider fork")
+            exec_env = forked_exec_env
+        return type(self)(exec_env, name=self._name, description=self._description)
 
     async def __aenter__(self) -> Tool[ViewImageParams, ToolUseCountMetadata]:
         """Enter async context: resolve exec_env and return view_image tool."""

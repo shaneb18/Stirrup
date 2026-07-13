@@ -23,8 +23,9 @@ Requires browser-use dependency (`uv add 'stirrup[browser]'`).
 import asyncio
 import os
 import urllib.parse
+from collections.abc import Callable
 from types import TracebackType
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, Field
 
@@ -232,6 +233,22 @@ class BrowserUseToolProvider(ToolProvider):
         self._extra_args = extra_args
 
         self._session: BrowserSession | None = None
+
+    def fork_for_session(
+        self,
+        fork_provider: Callable[[ToolProvider], ToolProvider],
+    ) -> Self:
+        """Reconstruct configuration without sharing a browser session."""
+        del fork_provider
+        return type(self)(
+            headless=self._headless,
+            disable_security=self._disable_security,
+            executable_path=self._executable_path,
+            cdp_url=self._cdp_url,
+            use_cloud=self._use_cloud,
+            tool_prefix=self._tool_prefix,
+            extra_args=list(self._extra_args) if self._extra_args is not None else None,
+        )
 
     def _tool_name(self, name: str) -> str:
         """Generate prefixed tool name."""

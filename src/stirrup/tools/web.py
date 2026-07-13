@@ -22,10 +22,11 @@ Example usage:
 import ipaddress
 import os
 import socket
+from collections.abc import Callable
 from functools import partial
 from html import escape
 from types import TracebackType
-from typing import Annotated, Any
+from typing import Annotated, Any, Self
 
 import httpx
 import trafilatura
@@ -462,6 +463,18 @@ class WebToolProvider(ToolProvider):
         self._brave_api_key = brave_api_key or os.getenv("BRAVE_API_KEY")
         self._fetch_client: httpx.AsyncClient | None = None
         self._search_client: httpx.AsyncClient | None = None
+
+    def fork_for_session(
+        self,
+        fork_provider: Callable[[ToolProvider], ToolProvider],
+    ) -> Self:
+        """Reconstruct configuration without sharing managed HTTP clients."""
+        del fork_provider
+        forked = type(self)(timeout=self._timeout, brave_api_key=self._brave_api_key)
+        # Preserve the configuration snapshot even if BRAVE_API_KEY changed
+        # after the configured provider was constructed.
+        forked._brave_api_key = self._brave_api_key  # noqa: SLF001
+        return forked
 
     async def __aenter__(self) -> list[Tool[Any, Any]]:
         """Enter async context: create HTTP clients and return web tools.

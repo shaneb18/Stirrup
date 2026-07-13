@@ -130,7 +130,15 @@ Speed metrics are available directly on each `AssistantMessage` via `request_sta
 
 ## Session
 
-The `session()` method returns the agent configured as an async context manager. Sessions handle:
+The `session()` method returns an isolated async context manager. Each call owns
+its provider resources, active tools, per-run logger fields, cache state, inputs,
+and outputs, so the same `Agent` can safely run overlapping or sequential
+sessions. The configured LLM client and static `Tool` definitions are shared.
+Custom logger aggregation sinks remain connected to the logger supplied to the
+Agent through its explicit `fork_for_session()` implementation, so metrics and
+recorded events are still available after a session.
+
+Sessions handle:
 
 - Tool lifecycle (setup and teardown of ToolProviders)
 - File uploads to execution environment
@@ -332,6 +340,13 @@ A `ToolProvider` is a class that manages resources and returns tools via async c
 from stirrup import ToolProvider, Tool
 
 class MyToolProvider(ToolProvider):
+    def __init__(self):
+        self.client = None
+
+    def fork_for_session(self, fork_provider):
+        # Reconstruct configuration; client is fresh session state.
+        return type(self)()
+
     async def __aenter__(self) -> Tool | list[Tool]:
         # Setup resources
         self.client = await create_client()
@@ -467,6 +482,10 @@ Implement `AgentLoggerBase` for custom logging:
 from stirrup.utils.logging import AgentLoggerBase
 
 class MyLogger(AgentLoggerBase):
+    def fork_for_session(self):
+        # Return a fresh per-run context. Pass explicit sinks if needed.
+        return type(self)()
+
     def __enter__(self):
         # Setup logging
         return self

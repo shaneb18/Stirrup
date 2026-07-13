@@ -8,11 +8,16 @@ All code execution backends extend [`CodeExecToolProvider`][stirrup.tools.code_b
 
 | Method | Purpose |
 |--------|---------|
+| `fork_for_session` | Reconstruct configuration with a fresh environment owner |
 | `__aenter__` | Initialize environment and return `code_exec` tool |
 | `__aexit__` | Cleanup environment (temp files, connections) |
 | `run_command` | Execute a shell command and return `CommandResult` |
 | `read_file_bytes` | Read file content from execution environment |
 | `write_file_bytes` | Write file content to execution environment |
+| `file_exists` | Check whether a file exists |
+| `is_directory` | Check whether a path is a directory |
+| `list_files` | List files recursively below a directory |
+| `view_image` | Read an image into an `ImageContentBlock` |
 
 The base class provides:
 
@@ -23,16 +28,42 @@ The base class provides:
 ## Minimal Implementation
 
 ```python
+from pathlib import Path
+
+from stirrup import ImageContentBlock, Tool
 from stirrup.tools.code_backends import (
     CodeExecToolProvider,
     CommandResult,
-    format_result,
 )
-from stirrup import Tool, ToolResult
 
 
 class SimpleExecProvider(CodeExecToolProvider):
     """Simple execution in current directory."""
+
+    def __init__(
+        self,
+        *,
+        allowed_commands: list[str] | None = None,
+        shell_timeout: int = 300,
+    ) -> None:
+        self.allowed_commands = (
+            list(allowed_commands) if allowed_commands is not None else None
+        )
+        self.shell_timeout = shell_timeout
+        super().__init__(
+            allowed_commands=self.allowed_commands,
+            shell_timeout=self.shell_timeout,
+        )
+
+    def fork_for_session(self, fork_provider):
+        return type(self)(
+            allowed_commands=(
+                list(self.allowed_commands)
+                if self.allowed_commands is not None
+                else None
+            ),
+            shell_timeout=self.shell_timeout,
+        )
 
     async def __aenter__(self) -> Tool:
         return self.get_code_exec_tool()
@@ -40,9 +71,15 @@ class SimpleExecProvider(CodeExecToolProvider):
     async def __aexit__(self, *args):
         pass  # No cleanup needed
 
-    async def run_command(self, cmd: str, *, timeout: int = 300) -> CommandResult:
+    async def run_command(
+        self,
+        cmd: str,
+        *,
+        timeout: int | None = None,
+    ) -> CommandResult:
         import asyncio
 
+        effective_timeout = self.shell_timeout if timeout is None else timeout
         try:
             proc = await asyncio.create_subprocess_shell(
                 cmd,
@@ -52,7 +89,7 @@ class SimpleExecProvider(CodeExecToolProvider):
 
             stdout, stderr = await asyncio.wait_for(
                 proc.communicate(),
-                timeout=timeout,
+                timeout=effective_timeout,
             )
 
             return CommandResult(
@@ -67,16 +104,35 @@ class SimpleExecProvider(CodeExecToolProvider):
                 stdout="",
                 stderr="",
                 error_kind="timeout",
-                advice=f"Command timed out after {timeout} seconds",
+                advice=f"Command timed out after {effective_timeout} seconds",
             )
 
     async def read_file_bytes(self, path: str) -> bytes:
-        with open(path, "rb") as f:
-            return f.read()
+        return Path(path).read_bytes()
 
     async def write_file_bytes(self, path: str, content: bytes) -> None:
-        with open(path, "wb") as f:
-            f.write(content)
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(content)
+
+    async def file_exists(self, path: str) -> bool:
+        return Path(path).is_file()
+
+    async def is_directory(self, path: str) -> bool:
+        return Path(path).is_dir()
+
+    async def list_files(self, path: str) -> list[str]:
+        directory = Path(path)
+        if not directory.is_dir():
+            return []
+        return sorted(
+            str(candidate.relative_to(directory))
+            for candidate in directory.rglob("*")
+            if candidate.is_file()
+        )
+
+    async def view_image(self, path: str) -> ImageContentBlock:
+        return ImageContentBlock(data=await self.read_file_bytes(path))
 ```
 
 ## Output Paths

@@ -2,8 +2,10 @@
 
 import shlex
 from collections import deque
+from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path, PurePosixPath
+from typing import Self
 
 from pydantic import ValidationError
 
@@ -19,7 +21,7 @@ except ImportError as e:
 import logging
 
 from stirrup.constants import SANDBOX_REQUEST_TIMEOUT, SANDBOX_TIMEOUT
-from stirrup.core.models import ImageContentBlock, Tool, ToolUseCountMetadata
+from stirrup.core.models import ImageContentBlock, Tool, ToolProvider, ToolUseCountMetadata
 
 from .base import (
     SHELL_TIMEOUT,
@@ -128,6 +130,22 @@ class E2BCodeExecToolProvider(CodeExecToolProvider):
         self._sandbox_kwargs = sandbox_kwargs or {}
         self._sbx: AsyncSandbox | None = None
         self._create_gate = create_gate
+
+    def fork_for_session(
+        self,
+        fork_provider: Callable[[ToolProvider], ToolProvider],
+    ) -> Self:
+        """Reconstruct configuration without sharing a live E2B sandbox."""
+        del fork_provider
+        return type(self)(
+            timeout=self._timeout,
+            request_timeout=self._request_timeout,
+            template=self._template,
+            allowed_commands=list(self._allowed_commands) if self._allowed_commands is not None else None,
+            create_gate=self._create_gate,
+            sandbox_kwargs=dict(self._sandbox_kwargs),
+            shell_timeout=self._shell_timeout,
+        )
 
     async def __aenter__(self) -> Tool[CodeExecutionParams, ToolUseCountMetadata]:
         """Initialize the E2B sandbox environment and return the code_exec tool."""
