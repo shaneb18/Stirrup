@@ -34,10 +34,13 @@ from .base import (
     CodeExecToolProvider,
     CodeExecutionParams,
     CommandResult,
-    SavedFile,
     SaveOutputFilesResult,
     UploadedFile,
     UploadFilesResult,
+    _ensure_output_destination_contained,
+    _local_output_destination_identities,
+    _relative_to_canonical_host_root,
+    _save_host_output_files,
 )
 
 logger = logging.getLogger(__name__)
@@ -443,11 +446,10 @@ class DockerCodeExecToolProvider(CodeExecToolProvider):
 
         # Handle absolute host paths, absolute container paths, and relative paths
         if source_path.is_absolute():
-            temp_dir_prefix = str(self._temp_dir) + os.sep
             working_dir_prefix = self._working_dir + "/"
-            if str(source_path).startswith(temp_dir_prefix):
-                # Already a valid host path within the temp directory
-                host_path = source_path
+            host_relative_path = _relative_to_canonical_host_root(path, (self._temp_dir,))
+            if host_relative_path is not None:
+                host_path = self._temp_dir / host_relative_path
             elif str(source_path).startswith(working_dir_prefix):
                 # Convert container absolute path to host path
                 # e.g., /workspace/output.txt -> <temp_dir>/output.txt
@@ -590,9 +592,6 @@ class DockerCodeExecToolProvider(CodeExecToolProvider):
             raise RuntimeError(
                 "ExecutionEnvironment not started. Ensure current Agent is equipped with a CodeExecToolProvider."
             )
-        if timeout is None:
-            timeout = self._shell_timeout
-        container = self._container  # Capture for lambda type narrowing
 
         # Check allowlist
         if not self._check_allowed(cmd):
@@ -603,6 +602,17 @@ class DockerCodeExecToolProvider(CodeExecToolProvider):
                 error_kind="command_not_allowed",
                 advice="Only commands matching the allowlist patterns are permitted.",
             )
+        return await self._run_command_unchecked(cmd, timeout=timeout)
+
+    async def _run_command_unchecked(self, cmd: str, *, timeout: int | None = None) -> CommandResult:
+        """Execute a trusted maintenance command or a prevalidated user command."""
+        if self._container is None:
+            raise RuntimeError(
+                "ExecutionEnvironment not started. Ensure current Agent is equipped with a CodeExecToolProvider."
+            )
+        if timeout is None:
+            timeout = self._shell_timeout
+        container = self._container  # Capture for lambda type narrowing
 
         # Enforce the timeout inside the container via coreutils `timeout(1)`.
         # It runs the command in its own process group and sends SIGKILL to the
@@ -716,11 +726,11 @@ class DockerCodeExecToolProvider(CodeExecToolProvider):
                 ]
                 quoted_paths = " ".join(shlex.quote(p) for p in container_paths)
                 chown_cmd = f"chown -R {host_uid}:{host_gid} {quoted_paths} 2>/dev/null || true"
-                await self.run_command(chown_cmd, timeout=10)
+                await self._run_command_unchecked(chown_cmd, timeout=10)
             else:
                 # Fix all files in working directory
                 chown_cmd = f"chown -R {host_uid}:{host_gid} {shlex.quote(self._working_dir)} 2>/dev/null || true"
-                await self.run_command(chown_cmd, timeout=10)
+                await self._run_command_unchecked(chown_cmd, timeout=10)
 
         except Exception as exc:
             # Don't fail the operation if chown fails, just log warning
@@ -770,49 +780,26 @@ class DockerCodeExecToolProvider(CodeExecToolProvider):
         # Fix ownership of files before moving them (solves permission issues with nested directories)
         await self._fix_file_ownership(paths)
 
-        # Local filesystem - use optimized move operation
-        output_dir_path = Path(output_dir)
-        output_dir_path.mkdir(parents=True, exist_ok=True)
+        return _save_host_output_files(
+            paths,
+            output_dir,
+            source_roots=self.output_source_roots(),
+            resolve_source=self._container_path_to_host,
+        )
 
-        result = SaveOutputFilesResult()
+    def output_source_roots(self) -> tuple[Path | str, ...]:
+        """Return absolute execution roots accepted when resolving output paths."""
+        roots: tuple[Path | str, ...] = (self._working_dir,)
+        if self._temp_dir is not None:
+            roots += (self._temp_dir,)
+        return roots
 
-        for source_path_str in paths:
-            try:
-                host_path = self._container_path_to_host(source_path_str)
-
-                if not host_path.exists():
-                    result.failed[source_path_str] = "File does not exist"
-                    logger.warning("Execution environment file does not exist: %s", source_path_str)
-                    continue
-
-                if not host_path.is_file():
-                    result.failed[source_path_str] = "Path is not a file"
-                    logger.warning("Execution environment path is not a file: %s", source_path_str)
-                    continue
-
-                file_size = host_path.stat().st_size
-                dest_path = output_dir_path / host_path.name
-
-                # Move file (overwrites if exists)
-                shutil.move(str(host_path), str(dest_path))
-
-                result.saved.append(
-                    SavedFile(
-                        source_path=source_path_str,
-                        output_path=dest_path,
-                        size=file_size,
-                    ),
-                )
-
-            except ValueError as exc:
-                # Path validation error from _container_path_to_host
-                result.failed[source_path_str] = str(exc)
-                logger.warning("Path validation error: %s", exc)
-            except Exception as exc:
-                result.failed[source_path_str] = str(exc)
-                logger.exception("Failed to move file: %s", source_path_str)
-
-        return result
+    async def validate_output_destination(self, destination: str, output_root: Path | str) -> frozenset[str]:
+        """Validate and identify a cross-environment destination beneath its requested root."""
+        host_destination = self._container_path_to_host(destination)
+        host_root = self._container_path_to_host(str(output_root))
+        _ensure_output_destination_contained(host_destination, host_root)
+        return _local_output_destination_identities(host_destination)
 
     async def upload_files(
         self,

@@ -1,10 +1,13 @@
 """Base types and abstract class for code execution backends."""
 
 import logging
+import os
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
+from stat import S_IMODE
 from typing import Annotated
 
 from pydantic import BaseModel, Field
@@ -18,6 +21,135 @@ MAX_LENGTH_SHELL_STDOUT = 20_000
 MAX_LENGTH_SHELL_STDERR = 20_000
 SHELL_TIMEOUT = 60 * 5
 _SHELL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _safe_output_relative_path(
+    source_path: str,
+    *,
+    source_roots: tuple[Path | str, ...] = (),
+) -> Path:
+    """Return a safe source-relative path for an output destination.
+
+    Relative paths retain their directory structure. Absolute paths are made
+    relative to the first matching backend root and rejected when no root
+    matches.
+    """
+    if not source_path or "\x00" in source_path:
+        raise ValueError("Output source path is empty or invalid")
+
+    windows_source = PureWindowsPath(source_path)
+    primary_root = str(source_roots[0]) if source_roots else ""
+    primary_windows_root = PureWindowsPath(primary_root)
+    primary_posix_root = PurePosixPath(primary_root)
+    windows_roots = [PureWindowsPath(str(root)) for root in source_roots]
+    # The backend root determines the path flavor. On POSIX, strings such as
+    # ``C:\report.txt`` are valid relative names, even though Windows parses
+    # them as absolute paths. A secondary Windows host root still lets Docker
+    # accept absolute paths inside its mounted directory on Windows.
+    uses_windows_paths = (primary_windows_root.is_absolute() and not primary_posix_root.is_absolute()) or (
+        windows_source.is_absolute() and any(root.is_absolute() for root in windows_roots)
+    )
+
+    if uses_windows_paths:
+        if (windows_source.drive or windows_source.root) and not windows_source.is_absolute():
+            raise ValueError(f"Output source path is rooted but not absolute: {source_path}")
+        source: PurePath = windows_source
+        roots: list[PurePath] = windows_roots
+    else:
+        source = PurePosixPath(source_path)
+        roots = [PurePosixPath(str(root).replace("\\", "/")) for root in source_roots]
+
+    if ".." in source.parts:
+        raise ValueError(f"Output source path contains traversal: {source_path}")
+    if not source.name:
+        raise ValueError(f"Output source path does not identify a file: {source_path}")
+
+    relative = source
+    if source.is_absolute():
+        for root in roots:
+            try:
+                relative = source.relative_to(root)
+            except ValueError:
+                continue
+            break
+        else:
+            relative = None if uses_windows_paths else _relative_to_canonical_host_root(source_path, source_roots)
+            if relative is None:
+                raise ValueError(f"Output source path is outside known execution roots: {source_path}")
+
+    if not relative.name or relative.is_absolute() or ".." in relative.parts:
+        raise ValueError(f"Output source path cannot be safely preserved: {source_path}")
+    return Path(*relative.parts)
+
+
+def _relative_to_canonical_host_root(
+    source_path: str,
+    source_roots: tuple[Path | str, ...],
+) -> Path | None:
+    """Preserve a lexical suffix beneath an equivalent canonical host root."""
+    source = Path(source_path)
+    for root in source_roots:
+        if not isinstance(root, Path):
+            continue
+        canonical_root = root.resolve(strict=False)
+        for ancestor in (source, *source.parents):
+            if ancestor.resolve(strict=False) == canonical_root:
+                return source.relative_to(ancestor)
+    return None
+
+
+def _reserve_output_destination(
+    destination: Path,
+    reserved: set[str],
+    *,
+    output_root: Path | None = None,
+) -> None:
+    """Reserve a filesystem-aware destination identity."""
+    if output_root is not None:
+        _ensure_output_destination_contained(destination, output_root)
+    identities = _local_output_destination_identities(destination)
+    if identities & reserved:
+        raise ValueError(f"Output destination collision: {destination}")
+    reserved.update(identities)
+
+
+def _local_output_destination_identities(destination: Path) -> frozenset[str]:
+    """Return normalized path and existing-file identities for a host destination."""
+    resolved = destination.resolve(strict=False)
+    identities = {f"path:{os.path.normcase(str(resolved))}"}
+    try:
+        stat_result = destination.stat()
+    except OSError:
+        pass
+    else:
+        identities.add(f"stat:{stat_result.st_dev}:{stat_result.st_ino}")
+    return frozenset(identities)
+
+
+def _source_directory_entry_identity(source_path: Path) -> str:
+    """Identify a source directory entry through its resolved parent and final name."""
+    parent_stat = source_path.parent.stat()
+    return f"{parent_stat.st_dev}:{parent_stat.st_ino}:{os.path.normcase(source_path.name)}"
+
+
+def _local_output_cleanup_identities(path: Path) -> frozenset[str]:
+    """Identify a cleanup candidate without losing its current directory entry."""
+    identities = set(_local_output_destination_identities(path))
+    try:
+        entry_identity = _source_directory_entry_identity(path)
+    except OSError:
+        pass
+    else:
+        identities.add(f"entry:{entry_identity}")
+    return frozenset(identities)
+
+
+def _ensure_output_destination_contained(destination: Path, output_root: Path) -> None:
+    """Reject a local destination whose resolved path escapes its output root."""
+    try:
+        destination.resolve(strict=False).relative_to(output_root.resolve(strict=False))
+    except ValueError as exc:
+        raise ValueError(f"Output destination escapes output directory: {destination}") from exc
 
 
 def _remove_shell_line_continuations(cmd: str) -> str:
@@ -238,12 +370,109 @@ class SavedFile:
     size: int
 
 
+@dataclass(frozen=True)
+class _CapturedOutputFile:
+    """Validated host-backed output captured before any source cleanup."""
+
+    source_path: str
+    source_fs_path: Path
+    source_identity: str
+    output_path: Path
+    content: bytes
+    mode: int
+
+
 @dataclass
 class SaveOutputFilesResult:
     """Result of saving output files from the execution environment."""
 
     saved: list[SavedFile] = field(default_factory=list)
     failed: dict[str, str] = field(default_factory=dict)  # source_path -> error message
+
+
+def _save_host_output_files(
+    paths: list[str],
+    output_dir: Path | str,
+    *,
+    source_roots: tuple[Path | str, ...],
+    resolve_source: Callable[[str], Path],
+) -> SaveOutputFilesResult:
+    """Save and remove host-backed outputs without losing aliased sources."""
+    output_root = Path(output_dir)
+    output_root.mkdir(parents=True, exist_ok=True)
+
+    result = SaveOutputFilesResult()
+    planned_destinations: set[str] = set()
+    captured_files: list[_CapturedOutputFile] = []
+
+    for source_path in paths:
+        try:
+            relative_path = _safe_output_relative_path(source_path, source_roots=source_roots)
+            source_fs_path = resolve_source(source_path)
+            resolved_source = source_fs_path.resolve()
+
+            if not source_fs_path.exists():
+                result.failed[source_path] = "File does not exist"
+                logger.warning("Execution environment file does not exist: %s", source_path)
+                continue
+            if not source_fs_path.is_file():
+                result.failed[source_path] = "Path is not a file"
+                logger.warning("Execution environment path is not a file: %s", source_path)
+                continue
+
+            destination = output_root / relative_path
+            _reserve_output_destination(destination, planned_destinations, output_root=output_root)
+            source_stat = resolved_source.stat()
+            captured_files.append(
+                _CapturedOutputFile(
+                    source_path=source_path,
+                    source_fs_path=source_fs_path,
+                    source_identity=_source_directory_entry_identity(source_fs_path),
+                    output_path=destination,
+                    content=resolved_source.read_bytes(),
+                    mode=S_IMODE(source_stat.st_mode),
+                )
+            )
+        except Exception as exc:
+            result.failed[source_path] = str(exc)
+            logger.exception("Failed to capture output file: %s", source_path)
+
+    written_destinations: set[str] = set()
+    saved_destination_identities: set[str] = set()
+    cleanup_sources: dict[str, Path] = {}
+    for captured in captured_files:
+        try:
+            _reserve_output_destination(
+                captured.output_path,
+                written_destinations,
+                output_root=output_root,
+            )
+            captured.output_path.parent.mkdir(parents=True, exist_ok=True)
+            captured.output_path.write_bytes(captured.content)
+            captured.output_path.chmod(captured.mode)
+            written_destinations.update(_local_output_destination_identities(captured.output_path))
+            saved_destination_identities.update(_local_output_cleanup_identities(captured.output_path))
+            cleanup_sources.setdefault(captured.source_identity, captured.source_fs_path)
+            result.saved.append(
+                SavedFile(
+                    source_path=captured.source_path,
+                    output_path=captured.output_path,
+                    size=len(captured.content),
+                )
+            )
+        except Exception as exc:
+            result.failed[captured.source_path] = str(exc)
+            logger.exception("Failed to save captured file: %s", captured.source_path)
+
+    for source_path in cleanup_sources.values():
+        try:
+            if _local_output_cleanup_identities(source_path) & saved_destination_identities:
+                continue
+            source_path.unlink()
+        except OSError:
+            logger.exception("Failed to clean saved source file: %s", source_path)
+
+    return result
 
 
 @dataclass
@@ -483,6 +712,28 @@ class CodeExecToolProvider(ToolProvider, ABC):
         """
         ...
 
+    def output_source_roots(self) -> tuple[Path | str, ...]:
+        """Return absolute execution roots accepted when resolving output paths."""
+        return ()
+
+    async def validate_output_source(self, source_path: str) -> str:
+        """Validate a source and return the backend path that is safe to read."""
+        return source_path
+
+    async def validate_output_destination(self, destination: str, output_root: Path | str) -> frozenset[str]:
+        """Validate and return the canonical identity of a cross-environment destination.
+
+        Backends with filesystem-specific path resolution override this to
+        account for symlinks within their execution environment.
+        """
+        normalized_destination = PurePosixPath(destination.replace("\\", "/"))
+        normalized_root = PurePosixPath(str(output_root).replace("\\", "/"))
+        try:
+            normalized_destination.relative_to(normalized_root)
+        except ValueError as exc:
+            raise ValueError(f"Output destination escapes output directory: {destination}") from exc
+        return frozenset({f"path:{normalized_destination.as_posix()}"})
+
     async def save_output_files(
         self,
         paths: list[str],
@@ -504,15 +755,28 @@ class CodeExecToolProvider(ToolProvider, ABC):
         """
         result = SaveOutputFilesResult()
         output_dir_str = str(output_dir)
+        reserved_destinations: set[str] = set()
+        reserved_environment_destinations: set[str] = set()
 
         for source_path in paths:
             try:
-                content = await self.read_file_bytes(source_path)
-                filename = Path(source_path).name
-                dest_path = f"{output_dir_str}/{filename}"
+                relative_path = _safe_output_relative_path(
+                    source_path,
+                    source_roots=self.output_source_roots(),
+                )
+                validated_source_path = await self.validate_output_source(source_path)
+                content = await self.read_file_bytes(validated_source_path)
+                dest_path = Path(output_dir) / relative_path
 
-                if dest_env:
+                if dest_env is not None:
                     # Transfer to another exec env (cross-environment)
+                    destination_identities = await dest_env.validate_output_destination(
+                        dest_path.as_posix(),
+                        output_dir,
+                    )
+                    if destination_identities & reserved_environment_destinations:
+                        raise ValueError(f"Output destination collision: {dest_path}")
+                    reserved_environment_destinations.update(destination_identities)
                     logger.debug(
                         "CROSS-ENV TRANSFER: %s (%d bytes) -> %s (dest_env: %s)",
                         source_path,
@@ -520,11 +784,19 @@ class CodeExecToolProvider(ToolProvider, ABC):
                         dest_path,
                         type(dest_env).__name__,
                     )
-                    await dest_env.write_file_bytes(dest_path, content)
-                    result.saved.append(SavedFile(source_path, Path(dest_path), len(content)))
+                    await dest_env.write_file_bytes(dest_path.as_posix(), content)
+                    reserved_environment_destinations.update(
+                        await dest_env.validate_output_destination(dest_path.as_posix(), output_dir),
+                    )
+                    result.saved.append(SavedFile(source_path, dest_path, len(content)))
                 else:
                     # Save to local filesystem
-                    output_path = Path(output_dir) / filename
+                    _reserve_output_destination(
+                        dest_path,
+                        reserved_destinations,
+                        output_root=Path(output_dir),
+                    )
+                    output_path = dest_path
                     output_path.parent.mkdir(parents=True, exist_ok=True)
                     logger.debug(
                         "SAVE TO LOCAL: %s (%d bytes) -> %s",
@@ -533,6 +805,7 @@ class CodeExecToolProvider(ToolProvider, ABC):
                         output_path,
                     )
                     output_path.write_bytes(content)
+                    reserved_destinations.update(_local_output_destination_identities(output_path))
                     result.saved.append(SavedFile(source_path, output_path, len(content)))
             except Exception as e:
                 logger.debug("TRANSFER FAILED: %s -> %s: %s", source_path, output_dir_str, e)

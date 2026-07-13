@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -17,6 +18,7 @@ from stirrup.tools.code_backends.docker import (
     DEFAULT_WORKING_DIR,
     DockerCodeExecToolProvider,
 )
+from stirrup.tools.code_backends.local import LocalCodeExecToolProvider
 
 
 @pytest.fixture
@@ -214,6 +216,47 @@ class TestDockerCodeExecToolProvider:
                 result = await provider.run_command("rm -rf /")
                 assert result.error_kind == "command_not_allowed"
 
+    async def test_save_output_files_prepares_ownership_outside_user_allowlist(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Saving outputs adjusts container ownership without passing maintenance commands through the user allowlist."""
+
+        class FakeExecResult:
+            exit_code = 0
+            output = (b"", b"")
+
+        class FakeContainer:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, object]] = []
+
+            def exec_run(self, **kwargs: object) -> FakeExecResult:
+                self.calls.append(kwargs)
+                return FakeExecResult()
+
+        provider = DockerCodeExecToolProvider.from_image(
+            "python:3.12-slim",
+            allowed_commands=[r"^echo$"],
+        )
+        container = FakeContainer()
+        sandbox = tmp_path / "sandbox"
+        sandbox.mkdir()
+        (sandbox / "report.txt").write_text("REPORT")
+        monkeypatch.setattr(provider, "_container", container)
+        monkeypatch.setattr(provider, "_temp_dir", sandbox)
+
+        disallowed = await provider.run_command("chown report.txt")
+        result = await provider.save_output_files(["report.txt"], tmp_path / "output")
+
+        assert disallowed.error_kind == "command_not_allowed"
+        assert container.calls
+        command = container.calls[0]["cmd"]
+        assert isinstance(command, list)
+        assert "chown -R" in command[-1]
+        assert result.failed == {}
+        assert (tmp_path / "output" / "report.txt").read_text() == "REPORT"
+
     async def test_save_output_files(
         self, mock_docker_client: MagicMock, tmp_path: Path, temp_output_dir: Path
     ) -> None:
@@ -244,6 +287,249 @@ class TestDockerCodeExecToolProvider:
                 abs_path = f"{DEFAULT_WORKING_DIR}/output2.txt"
                 result = await provider.save_output_files([abs_path], temp_output_dir)
                 assert len(result.saved) == 1
+
+    async def test_save_output_files_preserves_nested_paths(
+        self, mock_docker_client: MagicMock, tmp_path: Path, temp_output_dir: Path
+    ) -> None:
+        """Relative and known-root absolute paths keep their container directories."""
+        provider = DockerCodeExecToolProvider.from_image("python:3.12-slim", temp_base_dir=tmp_path)
+
+        with (
+            patch("stirrup.tools.code_backends.docker.docker.from_env", return_value=mock_docker_client),
+            patch("stirrup.tools.code_backends.docker.to_thread") as mock_to_thread,
+        ):
+            mock_to_thread.run_sync = AsyncMock(side_effect=lambda fn, *args: fn(*args) if not args else fn)
+
+            async with provider:
+                assert provider.temp_dir is not None
+                for directory, content in (("left", "LEFT"), ("right", "RIGHT"), ("absolute", "ABSOLUTE")):
+                    source = provider.temp_dir / directory / "report.txt"
+                    source.parent.mkdir(parents=True)
+                    source.write_text(content)
+
+                result = await provider.save_output_files(
+                    [
+                        "left/report.txt",
+                        "right/report.txt",
+                        f"{DEFAULT_WORKING_DIR}/absolute/report.txt",
+                    ],
+                    temp_output_dir,
+                )
+
+        assert [saved.output_path for saved in result.saved] == [
+            temp_output_dir / "left" / "report.txt",
+            temp_output_dir / "right" / "report.txt",
+            temp_output_dir / "absolute" / "report.txt",
+        ]
+        assert (temp_output_dir / "left" / "report.txt").read_text() == "LEFT"
+        assert (temp_output_dir / "right" / "report.txt").read_text() == "RIGHT"
+        assert (temp_output_dir / "absolute" / "report.txt").read_text() == "ABSOLUTE"
+
+    @pytest.mark.parametrize("cross_environment", [False, True])
+    async def test_save_output_files_accepts_canonical_host_path_beneath_symlinked_root(
+        self,
+        mock_docker_client: MagicMock,
+        tmp_path: Path,
+        cross_environment: bool,
+    ) -> None:
+        """Direct and cross-environment saves accept canonical paths beneath a host-root alias."""
+        real_temp_root = tmp_path / "real-temp"
+        real_temp_root.mkdir()
+        temp_root_alias = tmp_path / "temp-alias"
+        temp_root_alias.symlink_to(real_temp_root, target_is_directory=True)
+        output_dir = tmp_path / "output"
+        source = DockerCodeExecToolProvider.from_image(
+            "python:3.12-slim",
+            temp_base_dir=temp_root_alias,
+        )
+        destination = LocalCodeExecToolProvider()
+
+        with (
+            patch("stirrup.tools.code_backends.docker.docker.from_env", return_value=mock_docker_client),
+            patch("stirrup.tools.code_backends.docker.to_thread") as mock_to_thread,
+        ):
+            mock_to_thread.run_sync = AsyncMock(side_effect=lambda fn, *args: fn(*args) if not args else fn)
+
+            async with source, destination:
+                assert source.temp_dir is not None
+                source_path = source.temp_dir / "nested" / "report.txt"
+                source_path.parent.mkdir()
+                source_path.write_bytes(b"REPORT")
+                canonical_source = source_path.resolve()
+                assert canonical_source.is_relative_to(source.temp_dir) is False
+
+                result = await source.save_output_files(
+                    [str(canonical_source)],
+                    "artifacts" if cross_environment else output_dir,
+                    dest_env=destination if cross_environment else None,
+                )
+
+                if cross_environment:
+                    assert await destination.read_file_bytes("artifacts/nested/report.txt") == b"REPORT"
+                else:
+                    assert (output_dir / "nested" / "report.txt").read_bytes() == b"REPORT"
+
+        assert result.failed == {}
+        expected_root = Path("artifacts") if cross_environment else output_dir
+        assert result.saved[0].output_path == expected_root / "nested" / "report.txt"
+
+    @pytest.mark.parametrize("cross_environment", [False, True])
+    async def test_save_output_files_accepts_macos_private_var_host_path(
+        self,
+        mock_docker_client: MagicMock,
+        tmp_path: Path,
+        cross_environment: bool,
+    ) -> None:
+        """Direct and cross-environment Docker saves accept /private/var for a /var mount."""
+        if Path("/var").resolve() != Path("/private/var"):
+            pytest.skip("requires the macOS /var -> /private/var alias")
+
+        output_dir = tmp_path / "output"
+        source = DockerCodeExecToolProvider.from_image("python:3.12-slim")
+        destination = LocalCodeExecToolProvider()
+
+        with (
+            patch("stirrup.tools.code_backends.docker.docker.from_env", return_value=mock_docker_client),
+            patch("stirrup.tools.code_backends.docker.to_thread") as mock_to_thread,
+        ):
+            mock_to_thread.run_sync = AsyncMock(side_effect=lambda fn, *args: fn(*args) if not args else fn)
+
+            async with source, destination:
+                assert source.temp_dir is not None
+                source_path = source.temp_dir / "nested" / "report.txt"
+                source_path.parent.mkdir()
+                source_path.write_bytes(b"REPORT")
+                canonical_source = source_path.resolve()
+                if canonical_source == source_path:
+                    pytest.skip("the configured temporary directory does not use /var")
+
+                result = await source.save_output_files(
+                    [str(canonical_source)],
+                    "artifacts" if cross_environment else output_dir,
+                    dest_env=destination if cross_environment else None,
+                )
+
+                if cross_environment:
+                    assert await destination.read_file_bytes("artifacts/nested/report.txt") == b"REPORT"
+                else:
+                    assert (output_dir / "nested" / "report.txt").read_bytes() == b"REPORT"
+
+        assert result.failed == {}
+        expected_root = Path("artifacts") if cross_environment else output_dir
+        assert result.saved[0].output_path == expected_root / "nested" / "report.txt"
+
+    async def test_save_output_files_rejects_outside_host_path_across_environments(
+        self,
+        mock_docker_client: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """Canonical host matching does not admit an outside file during transfer."""
+        outside = tmp_path / "outside" / "report.txt"
+        outside.parent.mkdir()
+        outside.write_bytes(b"SECRET")
+        source = DockerCodeExecToolProvider.from_image("python:3.12-slim", temp_base_dir=tmp_path / "temp")
+        destination = LocalCodeExecToolProvider()
+
+        with (
+            patch("stirrup.tools.code_backends.docker.docker.from_env", return_value=mock_docker_client),
+            patch("stirrup.tools.code_backends.docker.to_thread") as mock_to_thread,
+        ):
+            mock_to_thread.run_sync = AsyncMock(side_effect=lambda fn, *args: fn(*args) if not args else fn)
+
+            async with source, destination:
+                result = await source.save_output_files(
+                    [str(outside.resolve())],
+                    "artifacts",
+                    dest_env=destination,
+                )
+
+                assert not await destination.file_exists("artifacts/report.txt")
+
+        assert result.saved == []
+        assert "outside known execution roots" in result.failed[str(outside.resolve())]
+
+    @pytest.mark.parametrize(
+        "source_path",
+        [
+            "/outside/report.txt",
+            *([r"C:\outside\report.txt", r"\\server\share\outside\report.txt"] if os.name == "nt" else []),
+        ],
+    )
+    async def test_save_output_files_rejects_unknown_absolute_paths(
+        self,
+        mock_docker_client: MagicMock,
+        tmp_path: Path,
+        temp_output_dir: Path,
+        source_path: str,
+    ) -> None:
+        """Absolute paths outside the container roots are not flattened into output."""
+        provider = DockerCodeExecToolProvider.from_image("python:3.12-slim", temp_base_dir=tmp_path)
+
+        with (
+            patch("stirrup.tools.code_backends.docker.docker.from_env", return_value=mock_docker_client),
+            patch("stirrup.tools.code_backends.docker.to_thread") as mock_to_thread,
+        ):
+            mock_to_thread.run_sync = AsyncMock(side_effect=lambda fn, *args: fn(*args) if not args else fn)
+
+            async with provider:
+                result = await provider.save_output_files([source_path], temp_output_dir)
+
+        assert result.saved == []
+        assert source_path in result.failed
+        assert "outside known execution roots" in result.failed[source_path]
+        assert not (temp_output_dir / "report.txt").exists()
+
+    async def test_save_output_files_dereferences_source_symlink(
+        self, mock_docker_client: MagicMock, tmp_path: Path, temp_output_dir: Path
+    ) -> None:
+        """A saved symlink artifact retains its mounted target content after cleanup."""
+        provider = DockerCodeExecToolProvider.from_image("python:3.12-slim", temp_base_dir=tmp_path)
+
+        with (
+            patch("stirrup.tools.code_backends.docker.docker.from_env", return_value=mock_docker_client),
+            patch("stirrup.tools.code_backends.docker.to_thread") as mock_to_thread,
+        ):
+            mock_to_thread.run_sync = AsyncMock(side_effect=lambda fn, *args: fn(*args) if not args else fn)
+
+            async with provider:
+                assert provider.temp_dir is not None
+                target = provider.temp_dir / "targets" / "report.txt"
+                target.parent.mkdir()
+                target.write_bytes(b"REPORT")
+                source = provider.temp_dir / "linked" / "report.txt"
+                source.parent.mkdir()
+                source.symlink_to(Path("../targets/report.txt"))
+
+                result = await provider.save_output_files(["linked/report.txt"], temp_output_dir)
+
+        saved_path = temp_output_dir / "linked" / "report.txt"
+        assert result.saved[0].output_path == saved_path
+        assert saved_path.is_symlink() is False
+        assert saved_path.read_bytes() == b"REPORT"
+
+    async def test_save_output_files_rejects_source_symlink_outside_mount(
+        self, mock_docker_client: MagicMock, tmp_path: Path, temp_output_dir: Path
+    ) -> None:
+        """Dereferencing a container source symlink cannot read outside the mount."""
+        provider = DockerCodeExecToolProvider.from_image("python:3.12-slim", temp_base_dir=tmp_path)
+        outside = tmp_path / "outside.txt"
+        outside.write_bytes(b"SECRET")
+
+        with (
+            patch("stirrup.tools.code_backends.docker.docker.from_env", return_value=mock_docker_client),
+            patch("stirrup.tools.code_backends.docker.to_thread") as mock_to_thread,
+        ):
+            mock_to_thread.run_sync = AsyncMock(side_effect=lambda fn, *args: fn(*args) if not args else fn)
+
+            async with provider:
+                assert provider.temp_dir is not None
+                (provider.temp_dir / "escape.txt").symlink_to(outside)
+                result = await provider.save_output_files(["escape.txt"], temp_output_dir)
+
+        assert result.saved == []
+        assert "escape.txt" in result.failed
+        assert outside.read_bytes() == b"SECRET"
+        assert not (temp_output_dir / "escape.txt").exists()
 
     async def test_upload_files(
         self, mock_docker_client: MagicMock, tmp_path: Path, sample_file: Path, sample_dir: Path

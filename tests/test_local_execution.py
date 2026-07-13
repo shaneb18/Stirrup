@@ -267,6 +267,584 @@ class TestLocalCodeExecToolProvider:
             assert len(result.failed) == 1
             assert "nonexistent.txt" in result.failed
 
+    async def test_save_output_files_preserves_nested_paths(self, temp_output_dir: Path) -> None:
+        """Files with the same basename retain their relative directory identity."""
+        provider = LocalCodeExecToolProvider()
+
+        async with provider:
+            await provider.write_file_bytes("left/report.txt", b"LEFT")
+            await provider.write_file_bytes("right/report.txt", b"RIGHT")
+
+            result = await provider.save_output_files(
+                ["left/report.txt", "right/report.txt"],
+                temp_output_dir,
+            )
+
+        assert [saved.output_path for saved in result.saved] == [
+            temp_output_dir / "left" / "report.txt",
+            temp_output_dir / "right" / "report.txt",
+        ]
+        assert (temp_output_dir / "left" / "report.txt").read_bytes() == b"LEFT"
+        assert (temp_output_dir / "right" / "report.txt").read_bytes() == b"RIGHT"
+
+    @pytest.mark.skipif(os.name == "nt", reason="backslashes are path separators on Windows")
+    async def test_save_output_files_preserves_posix_backslash_filename(self, temp_output_dir: Path) -> None:
+        """A POSIX backslash filename remains distinct from the corresponding nested path."""
+        provider = LocalCodeExecToolProvider()
+
+        async with provider:
+            await provider.write_file_bytes(r"left\report.txt", b"BACKSLASH")
+            await provider.write_file_bytes("left/report.txt", b"NESTED")
+
+            result = await provider.save_output_files(
+                [r"left\report.txt", "left/report.txt"],
+                temp_output_dir,
+            )
+
+        assert result.failed == {}
+        assert (temp_output_dir / r"left\report.txt").read_bytes() == b"BACKSLASH"
+        assert (temp_output_dir / "left" / "report.txt").read_bytes() == b"NESTED"
+
+    @pytest.mark.skipif(os.name == "nt", reason="drive prefixes are reserved on Windows")
+    async def test_save_output_files_preserves_posix_colon_filename(self, temp_output_dir: Path) -> None:
+        """A valid POSIX relative filename containing a colon is saved unchanged."""
+        provider = LocalCodeExecToolProvider()
+
+        async with provider:
+            await provider.write_file_bytes("a:report.txt", b"COLON")
+
+            result = await provider.save_output_files(["a:report.txt"], temp_output_dir)
+
+        assert result.failed == {}
+        assert (temp_output_dir / "a:report.txt").read_bytes() == b"COLON"
+
+    async def test_save_output_files_preserves_absolute_path_beneath_root(self, temp_output_dir: Path) -> None:
+        """Absolute local sandbox paths become relative to the sandbox root."""
+        provider = LocalCodeExecToolProvider()
+
+        async with provider:
+            await provider.write_file_bytes("nested/report.txt", b"REPORT")
+            assert provider.temp_dir is not None
+
+            result = await provider.save_output_files(
+                [str(provider.temp_dir / "nested" / "report.txt")],
+                temp_output_dir,
+            )
+
+        assert result.saved[0].output_path == temp_output_dir / "nested" / "report.txt"
+        assert (temp_output_dir / "nested" / "report.txt").read_bytes() == b"REPORT"
+
+    async def test_save_output_files_accepts_canonical_path_beneath_symlinked_root(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """A canonical host path keeps its suffix when the sandbox root uses an alias."""
+        real_temp_root = tmp_path / "real-temp"
+        real_temp_root.mkdir()
+        temp_root_alias = tmp_path / "temp-alias"
+        temp_root_alias.symlink_to(real_temp_root, target_is_directory=True)
+        output_dir = tmp_path / "output"
+        provider = LocalCodeExecToolProvider(temp_base_dir=temp_root_alias)
+
+        async with provider:
+            await provider.write_file_bytes("nested/report.txt", b"REPORT")
+            assert provider.temp_dir is not None
+            canonical_source = (provider.temp_dir / "nested" / "report.txt").resolve()
+            assert canonical_source.is_relative_to(provider.temp_dir) is False
+
+            result = await provider.save_output_files([str(canonical_source)], output_dir)
+
+        saved_path = output_dir / "nested" / "report.txt"
+        assert result.failed == {}
+        assert result.saved[0].output_path == saved_path
+        assert saved_path.read_bytes() == b"REPORT"
+
+    async def test_save_output_files_accepts_macos_private_var_source_alias(self, tmp_path: Path) -> None:
+        """The canonical /private/var source for a /var sandbox remains saveable on macOS."""
+        if Path("/var").resolve() != Path("/private/var"):
+            pytest.skip("requires the macOS /var -> /private/var alias")
+
+        provider = LocalCodeExecToolProvider()
+        output_dir = tmp_path / "output"
+
+        async with provider:
+            await provider.write_file_bytes("nested/report.txt", b"REPORT")
+            assert provider.temp_dir is not None
+            canonical_source = (provider.temp_dir / "nested" / "report.txt").resolve()
+            if canonical_source == provider.temp_dir / "nested" / "report.txt":
+                pytest.skip("the configured temporary directory does not use /var")
+
+            result = await provider.save_output_files([str(canonical_source)], output_dir)
+
+        saved_path = output_dir / "nested" / "report.txt"
+        assert result.failed == {}
+        assert result.saved[0].output_path == saved_path
+        assert saved_path.read_bytes() == b"REPORT"
+
+    async def test_save_output_files_preserves_canonical_path_across_environments(self, tmp_path: Path) -> None:
+        """Cross-environment transfer accepts a canonical source beneath an aliased root."""
+        real_temp_root = tmp_path / "real-temp"
+        real_temp_root.mkdir()
+        temp_root_alias = tmp_path / "temp-alias"
+        temp_root_alias.symlink_to(real_temp_root, target_is_directory=True)
+        source = LocalCodeExecToolProvider(temp_base_dir=temp_root_alias)
+        destination = LocalCodeExecToolProvider()
+
+        async with source, destination:
+            await source.write_file_bytes("nested/report.txt", b"REPORT")
+            assert source.temp_dir is not None
+            canonical_source = (source.temp_dir / "nested" / "report.txt").resolve()
+
+            result = await source.save_output_files(
+                [str(canonical_source)],
+                "artifacts",
+                dest_env=destination,
+            )
+
+            assert await source.file_exists("nested/report.txt") is True
+            assert await destination.read_file_bytes("artifacts/nested/report.txt") == b"REPORT"
+
+        assert result.failed == {}
+        assert result.saved[0].output_path == Path("artifacts/nested/report.txt")
+
+    @pytest.mark.parametrize(
+        "source_path",
+        (
+            [r"C:\outside\report.txt", r"\\server\share\outside\report.txt"]
+            if os.name == "nt"
+            else ["/outside/report.txt"]
+        ),
+    )
+    async def test_save_output_files_rejects_unknown_absolute_paths(
+        self,
+        temp_output_dir: Path,
+        source_path: str,
+    ) -> None:
+        """Absolute paths outside the local sandbox root are not flattened into output."""
+        provider = LocalCodeExecToolProvider()
+
+        async with provider:
+            result = await provider.save_output_files([source_path], temp_output_dir)
+
+        assert result.saved == []
+        assert source_path in result.failed
+        assert "outside known execution roots" in result.failed[source_path]
+        assert not (temp_output_dir / "report.txt").exists()
+
+    async def test_save_output_files_dereferences_source_symlink(self, temp_output_dir: Path) -> None:
+        """A saved symlink artifact retains its in-sandbox target content after cleanup."""
+        provider = LocalCodeExecToolProvider()
+
+        async with provider:
+            assert provider.temp_dir is not None
+            target = provider.temp_dir / "targets" / "report.txt"
+            target.parent.mkdir()
+            target.write_bytes(b"REPORT")
+            source = provider.temp_dir / "linked" / "report.txt"
+            source.parent.mkdir()
+            source.symlink_to(Path("../targets/report.txt"))
+
+            result = await provider.save_output_files(["linked/report.txt"], temp_output_dir)
+
+        saved_path = temp_output_dir / "linked" / "report.txt"
+        assert result.saved[0].output_path == saved_path
+        assert saved_path.is_symlink() is False
+        assert saved_path.read_bytes() == b"REPORT"
+
+    @pytest.mark.parametrize(
+        "paths",
+        [
+            ["targets/report.txt", "linked/report.txt"],
+            ["linked/report.txt", "targets/report.txt"],
+        ],
+    )
+    async def test_save_output_files_snapshots_symlink_and_target_before_cleanup(
+        self,
+        temp_output_dir: Path,
+        paths: list[str],
+    ) -> None:
+        """A requested symlink and its target both survive regardless of request order."""
+        provider = LocalCodeExecToolProvider()
+
+        async with provider:
+            assert provider.temp_dir is not None
+            target = provider.temp_dir / "targets" / "report.txt"
+            target.parent.mkdir()
+            target.write_bytes(b"REPORT")
+            source = provider.temp_dir / "linked" / "report.txt"
+            source.parent.mkdir()
+            source.symlink_to(Path("../targets/report.txt"))
+
+            result = await provider.save_output_files(paths, temp_output_dir)
+
+        assert len(result.saved) == 2
+        assert result.failed == {}
+        assert (temp_output_dir / "targets" / "report.txt").read_bytes() == b"REPORT"
+        assert (temp_output_dir / "linked" / "report.txt").read_bytes() == b"REPORT"
+
+    @pytest.mark.parametrize(
+        "paths",
+        [
+            ["real/report.txt", "alias/report.txt"],
+            ["alias/report.txt", "real/report.txt"],
+        ],
+    )
+    async def test_save_output_files_deduplicates_cleanup_through_symlinked_parent(
+        self,
+        temp_output_dir: Path,
+        paths: list[str],
+    ) -> None:
+        """Lexical aliases through a directory symlink both save without duplicate cleanup."""
+        provider = LocalCodeExecToolProvider()
+
+        async with provider:
+            assert provider.temp_dir is not None
+            target = provider.temp_dir / "real" / "report.txt"
+            target.parent.mkdir()
+            target.write_bytes(b"REPORT")
+            (provider.temp_dir / "alias").symlink_to(Path("real"), target_is_directory=True)
+
+            result = await provider.save_output_files(paths, temp_output_dir)
+
+            assert target.exists() is False
+
+        assert len(result.saved) == 2
+        assert result.failed == {}
+        assert (temp_output_dir / "real" / "report.txt").read_bytes() == b"REPORT"
+        assert (temp_output_dir / "alias" / "report.txt").read_bytes() == b"REPORT"
+
+    async def test_save_output_files_cleans_distinct_hard_link_entries(self, temp_output_dir: Path) -> None:
+        """Hard links share content identity but remain distinct source entries to clean."""
+        provider = LocalCodeExecToolProvider()
+
+        async with provider:
+            assert provider.temp_dir is not None
+            first = provider.temp_dir / "links" / "first.txt"
+            first.parent.mkdir()
+            first.write_bytes(b"REPORT")
+            second = provider.temp_dir / "links" / "second.txt"
+            second.hardlink_to(first)
+
+            result = await provider.save_output_files(
+                ["links/first.txt", "links/second.txt"],
+                temp_output_dir,
+            )
+
+            assert first.exists() is False
+            assert second.exists() is False
+
+        assert len(result.saved) == 2
+        assert result.failed == {}
+        assert (temp_output_dir / "links" / "first.txt").read_bytes() == b"REPORT"
+        assert (temp_output_dir / "links" / "second.txt").read_bytes() == b"REPORT"
+
+    async def test_save_output_files_keeps_destination_when_output_is_sandbox_root(self) -> None:
+        """Saving onto the source entry does not delete the reported destination."""
+        provider = LocalCodeExecToolProvider()
+
+        async with provider:
+            await provider.write_file_bytes("report.txt", b"REPORT")
+            assert provider.temp_dir is not None
+
+            result = await provider.save_output_files(["report.txt"], provider.temp_dir)
+
+            saved_path = provider.temp_dir / "report.txt"
+            assert result.failed == {}
+            assert result.saved[0].output_path == saved_path
+            assert saved_path.read_bytes() == b"REPORT"
+
+    @pytest.mark.parametrize(
+        "paths",
+        [
+            ["report.txt", "artifacts/report.txt"],
+            ["artifacts/report.txt", "report.txt"],
+        ],
+    )
+    async def test_save_output_files_keeps_destinations_in_overlapping_descendant(
+        self,
+        paths: list[str],
+    ) -> None:
+        """A source entry that becomes another saved destination is not cleaned."""
+        provider = LocalCodeExecToolProvider()
+
+        async with provider:
+            await provider.write_file_bytes("report.txt", b"ROOT")
+            await provider.write_file_bytes("artifacts/report.txt", b"NESTED")
+            assert provider.temp_dir is not None
+            output_dir = provider.temp_dir / "artifacts"
+
+            result = await provider.save_output_files(paths, output_dir)
+
+            root_destination = output_dir / "report.txt"
+            nested_destination = output_dir / "artifacts" / "report.txt"
+            assert result.failed == {}
+            assert root_destination.read_bytes() == b"ROOT"
+            assert nested_destination.read_bytes() == b"NESTED"
+            assert (provider.temp_dir / "report.txt").exists() is False
+
+    async def test_save_output_files_keeps_destination_through_directory_alias(self, tmp_path: Path) -> None:
+        """A symlinked output root cannot make cleanup unlink the saved entry."""
+        provider = LocalCodeExecToolProvider()
+
+        async with provider:
+            await provider.write_file_bytes("report.txt", b"REPORT")
+            assert provider.temp_dir is not None
+            output_alias = tmp_path / "output-alias"
+            output_alias.symlink_to(provider.temp_dir, target_is_directory=True)
+
+            result = await provider.save_output_files(["report.txt"], output_alias)
+
+            saved_path = output_alias / "report.txt"
+            assert result.failed == {}
+            assert result.saved[0].output_path == saved_path
+            assert saved_path.read_bytes() == b"REPORT"
+            assert (provider.temp_dir / "report.txt").read_bytes() == b"REPORT"
+
+    async def test_save_output_files_keeps_destination_through_leaf_symlink(self) -> None:
+        """Cleanup cannot leave a reported in-root destination symlink dangling."""
+        provider = LocalCodeExecToolProvider()
+
+        async with provider:
+            await provider.write_file_bytes("artifacts/report.txt", b"REPORT")
+            assert provider.temp_dir is not None
+            output_dir = provider.temp_dir / "artifacts"
+            saved_path = output_dir / "artifacts" / "report.txt"
+            saved_path.parent.mkdir()
+            saved_path.symlink_to(Path("../report.txt"))
+
+            result = await provider.save_output_files(["artifacts/report.txt"], output_dir)
+
+            assert result.failed == {}
+            assert result.saved[0].output_path == saved_path
+            assert saved_path.read_bytes() == b"REPORT"
+            assert (output_dir / "report.txt").read_bytes() == b"REPORT"
+
+    async def test_save_output_files_keeps_source_hard_linking_saved_destination(self, tmp_path: Path) -> None:
+        """Cleanup preserves a source entry sharing the saved destination's inode."""
+        provider = LocalCodeExecToolProvider()
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+
+        async with provider:
+            await provider.write_file_bytes("report.txt", b"REPORT")
+            assert provider.temp_dir is not None
+            source = provider.temp_dir / "report.txt"
+            destination = output_dir / "report.txt"
+            destination.hardlink_to(source)
+
+            result = await provider.save_output_files(["report.txt"], output_dir)
+
+            assert result.failed == {}
+            assert destination.read_bytes() == b"REPORT"
+            assert source.read_bytes() == b"REPORT"
+
+    async def test_save_output_files_rejects_source_symlink_outside_sandbox(self, tmp_path: Path) -> None:
+        """Dereferencing a source symlink cannot read a target outside the sandbox."""
+        provider = LocalCodeExecToolProvider()
+        outside = tmp_path / "outside.txt"
+        output_dir = tmp_path / "output"
+        outside.write_bytes(b"SECRET")
+
+        async with provider:
+            assert provider.temp_dir is not None
+            (provider.temp_dir / "escape.txt").symlink_to(outside)
+            result = await provider.save_output_files(["escape.txt"], output_dir)
+
+        assert result.saved == []
+        assert "escape.txt" in result.failed
+        assert outside.read_bytes() == b"SECRET"
+        assert not (output_dir / "escape.txt").exists()
+
+    async def test_save_output_files_rejects_source_traversal(self, temp_output_dir: Path) -> None:
+        """Lexical traversal is rejected even when it resolves inside the sandbox."""
+        provider = LocalCodeExecToolProvider()
+
+        async with provider:
+            await provider.write_file_bytes("report.txt", b"REPORT")
+            result = await provider.save_output_files(["nested/../report.txt"], temp_output_dir)
+
+            assert "nested/../report.txt" in result.failed
+            assert await provider.file_exists("report.txt") is True
+
+        assert result.saved == []
+        assert not (temp_output_dir / "report.txt").exists()
+
+    async def test_save_output_files_rejects_symlink_escape(self, tmp_path: Path) -> None:
+        """A destination subdirectory symlink cannot redirect output outside the requested directory."""
+        provider = LocalCodeExecToolProvider()
+        output_dir = tmp_path / "output"
+        outside_dir = tmp_path / "outside"
+        output_dir.mkdir()
+        outside_dir.mkdir()
+        (output_dir / "nested").symlink_to(outside_dir, target_is_directory=True)
+
+        async with provider:
+            await provider.write_file_bytes("nested/report.txt", b"REPORT")
+            result = await provider.save_output_files(["nested/report.txt"], output_dir)
+
+            assert await provider.file_exists("nested/report.txt") is True
+
+        assert result.saved == []
+        assert "nested/report.txt" in result.failed
+        assert not (outside_dir / "report.txt").exists()
+
+    async def test_save_output_files_preserves_paths_across_environments(self) -> None:
+        """The base cross-environment transfer keeps source-relative directories."""
+        source = LocalCodeExecToolProvider()
+        destination = LocalCodeExecToolProvider()
+
+        async with source, destination:
+            await source.write_file_bytes("left/report.txt", b"LEFT")
+            await source.write_file_bytes("right/report.txt", b"RIGHT")
+
+            result = await source.save_output_files(
+                ["left/report.txt", "right/report.txt"],
+                "artifacts",
+                dest_env=destination,
+            )
+
+            assert await destination.read_file_bytes("artifacts/left/report.txt") == b"LEFT"
+            assert await destination.read_file_bytes("artifacts/right/report.txt") == b"RIGHT"
+
+        assert [saved.output_path for saved in result.saved] == [
+            Path("artifacts/left/report.txt"),
+            Path("artifacts/right/report.txt"),
+        ]
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows-looking names are not relative Windows paths")
+    @pytest.mark.parametrize("source_path", [r"C:\report.txt", "C:/report.txt"])
+    async def test_save_output_files_preserves_windows_looking_posix_paths(
+        self,
+        tmp_path: Path,
+        source_path: str,
+    ) -> None:
+        """POSIX files keep their names even when the text resembles a Windows path."""
+        provider = LocalCodeExecToolProvider()
+        output_dir = tmp_path / "output"
+
+        async with provider:
+            await provider.write_file_bytes(source_path, b"REPORT")
+            result = await provider.save_output_files([source_path], output_dir)
+
+        assert result.failed == {}
+        assert (output_dir / source_path).read_bytes() == b"REPORT"
+
+    async def test_save_output_files_preserves_known_root_absolute_path_across_environments(self) -> None:
+        """A source absolute path beneath its sandbox root stays source-relative in transfer."""
+        source = LocalCodeExecToolProvider()
+        destination = LocalCodeExecToolProvider()
+
+        async with source, destination:
+            await source.write_file_bytes("nested/report.txt", b"REPORT")
+            assert source.temp_dir is not None
+            source_path = str(source.temp_dir / "nested" / "report.txt")
+
+            result = await source.save_output_files(
+                [source_path],
+                "artifacts",
+                dest_env=destination,
+            )
+
+            assert await destination.read_file_bytes("artifacts/nested/report.txt") == b"REPORT"
+
+        assert result.saved[0].output_path == Path("artifacts/nested/report.txt")
+
+    @pytest.mark.parametrize(
+        "source_path",
+        (
+            [r"C:\outside\report.txt", r"\\server\share\outside\report.txt"]
+            if os.name == "nt"
+            else ["/outside/report.txt"]
+        ),
+    )
+    async def test_save_output_files_rejects_unknown_absolute_path_across_environments(
+        self,
+        source_path: str,
+    ) -> None:
+        """Cross-environment transfer rejects absolute sources outside known roots."""
+        source = LocalCodeExecToolProvider()
+        destination = LocalCodeExecToolProvider()
+
+        async with source, destination:
+            result = await source.save_output_files(
+                [source_path],
+                "artifacts",
+                dest_env=destination,
+            )
+
+        assert result.saved == []
+        assert source_path in result.failed
+        assert "outside known execution roots" in result.failed[source_path]
+
+    async def test_save_output_files_rejects_cross_environment_symlink_escape(self) -> None:
+        """The destination provider enforces containment beneath the requested output directory."""
+        source = LocalCodeExecToolProvider()
+        destination = LocalCodeExecToolProvider()
+
+        async with source, destination:
+            await source.write_file_bytes("nested/report.txt", b"REPORT")
+            assert destination.temp_dir is not None
+            output_dir = destination.temp_dir / "artifacts"
+            outside_dir = destination.temp_dir / "outside"
+            output_dir.mkdir()
+            outside_dir.mkdir()
+            (output_dir / "nested").symlink_to(outside_dir, target_is_directory=True)
+
+            result = await source.save_output_files(
+                ["nested/report.txt"],
+                "artifacts",
+                dest_env=destination,
+            )
+
+            assert await source.file_exists("nested/report.txt") is True
+            assert not (outside_dir / "report.txt").exists()
+
+        assert result.saved == []
+        assert "nested/report.txt" in result.failed
+
+    async def test_save_output_files_rejects_cross_environment_canonical_collision(self) -> None:
+        """Different in-root aliases cannot overwrite the same canonical destination."""
+        source = LocalCodeExecToolProvider()
+        destination = LocalCodeExecToolProvider()
+
+        async with source, destination:
+            await source.write_file_bytes("left/report.txt", b"LEFT")
+            await source.write_file_bytes("right/report.txt", b"RIGHT")
+            assert destination.temp_dir is not None
+            output_dir = destination.temp_dir / "artifacts"
+            shared_dir = output_dir / "shared"
+            shared_dir.mkdir(parents=True)
+            (output_dir / "left").symlink_to(shared_dir, target_is_directory=True)
+            (output_dir / "right").symlink_to(shared_dir, target_is_directory=True)
+
+            result = await source.save_output_files(
+                ["left/report.txt", "right/report.txt"],
+                "artifacts",
+                dest_env=destination,
+            )
+
+            assert (shared_dir / "report.txt").read_bytes() == b"LEFT"
+
+        assert len(result.saved) == 1
+        assert "right/report.txt" in result.failed
+
+    async def test_save_output_files_preserves_case_distinct_paths(self, tmp_path: Path) -> None:
+        probe = tmp_path / "CaseProbe"
+        probe.write_text("probe")
+        if (tmp_path / "caseprobe").exists():
+            pytest.skip("filesystem is case-insensitive")
+
+        provider = LocalCodeExecToolProvider()
+        output_dir = tmp_path / "output"
+        async with provider:
+            await provider.write_file_bytes("Report.txt", b"UPPER")
+            await provider.write_file_bytes("report.txt", b"lower")
+            result = await provider.save_output_files(["Report.txt", "report.txt"], output_dir)
+
+        assert result.failed == {}
+        assert {path.name for path in output_dir.iterdir()} == {"Report.txt", "report.txt"}
+        assert sorted(path.read_bytes() for path in output_dir.iterdir()) == [b"UPPER", b"lower"]
+
     async def test_upload_files(self, sample_file: Path, sample_dir: Path) -> None:
         """Test uploading files to the execution environment."""
         provider = LocalCodeExecToolProvider()

@@ -1,13 +1,15 @@
 """E2B cloud execution environment backend for code execution."""
 
+import shlex
+from collections import deque
 from contextlib import AbstractAsyncContextManager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from pydantic import ValidationError
 
 try:
     from e2b import InvalidArgumentException, TimeoutException
-    from e2b.sandbox.filesystem.filesystem import FileType
+    from e2b.sandbox.filesystem.filesystem import EntryInfo, FileType
     from e2b_code_interpreter import AsyncSandbox, CommandExitException
 except ImportError as e:
     raise ImportError(
@@ -24,13 +26,13 @@ from .base import (
     CodeExecToolProvider,
     CodeExecutionParams,
     CommandResult,
-    SavedFile,
-    SaveOutputFilesResult,
     UploadedFile,
     UploadFilesResult,
 )
 
 logger = logging.getLogger(__name__)
+
+E2B_WORKING_DIR = "/home/user"
 
 
 def make_create_gate(max_rate: float, time_period: float = 1) -> AbstractAsyncContextManager[object]:
@@ -326,85 +328,103 @@ class E2BCodeExecToolProvider(CodeExecToolProvider):
                 error_kind="timeout",
             )
 
-    async def save_output_files(
-        self,
-        paths: list[str],
-        output_dir: Path | str,
-        dest_env: "CodeExecToolProvider | None" = None,
-    ) -> SaveOutputFilesResult:
-        """Save files from the E2B execution environment to a destination.
+    def output_source_roots(self) -> tuple[Path | str, ...]:
+        """Return absolute execution roots accepted when resolving output paths."""
+        return (E2B_WORKING_DIR,)
 
-        When dest_env is None (local filesystem), files are downloaded from the
-        sandbox and saved locally.
+    async def validate_output_source(self, source_path: str) -> str:
+        """Return the final E2B source after validating every path component."""
+        info, validated_source_path = await self._validated_output_source_info(source_path)
+        if info.type != FileType.FILE:
+            raise ValueError(f"Path is not a file (type: {info.type})")
+        return validated_source_path
 
-        When dest_env is provided (cross-environment transfer), files are copied
-        using the base class implementation via read/write primitives.
-
-        Args:
-            paths: List of file paths in the execution environment to save.
-            output_dir: Directory path to save files to.
-            dest_env: If provided, output_dir is interpreted as a path within dest_env
-                      (cross-environment transfer). If None, output_dir is a local
-                      filesystem path.
-
-        Returns:
-            SaveOutputFilesResult containing lists of saved files and any failures.
-
-        """
+    async def _validated_output_source_info(self, source_path: str) -> tuple[EntryInfo, str]:
+        """Resolve every E2B source component and return the final in-root entry and path."""
         if self._sbx is None:
-            raise RuntimeError(
-                "ExecutionEnvironment not started. Ensure current Agent is equipped with a CodeExecToolProvider."
-            )
+            raise RuntimeError("ExecutionEnvironment not started.")
 
-        # If dest_env is provided, use the base class implementation (cross-env transfer)
-        if dest_env is not None:
-            return await super().save_output_files(paths, output_dir, dest_env)
-
-        # Local filesystem - use optimized E2B API
-        output_dir_path = Path(output_dir)
-        output_dir_path.mkdir(parents=True, exist_ok=True)
-
-        result = SaveOutputFilesResult()
-
-        for env_path in paths:
+        execution_root = PurePosixPath(E2B_WORKING_DIR)
+        requested_path = PurePosixPath(source_path)
+        if requested_path.is_absolute():
             try:
-                # Check if file exists
-                if not await self._sbx.files.exists(env_path):
-                    result.failed[env_path] = "File does not exist"
-                    logger.warning("Execution environment file does not exist: %s", env_path)
-                    continue
+                requested_path = requested_path.relative_to(execution_root)
+            except ValueError as exc:
+                raise ValueError(f"E2B output source is outside E2B execution root: {source_path}") from exc
 
-                # Get file info to verify it's a file (not a directory)
-                info = await self._sbx.files.get_info(env_path)
-                if info.type != FileType.FILE:
-                    result.failed[env_path] = f"Path is not a file (type: {info.type})"
-                    logger.warning("Execution environment path is not a file: %s (type: %s)", env_path, info.type)
-                    continue
+        pending_components = deque(requested_path.parts)
+        resolved_path = execution_root
+        visited_symlinks: set[PurePosixPath] = set()
+        final_info: EntryInfo | None = None
 
-                # Read file content from execution environment
-                file_bytes = await self._sbx.files.read(env_path, format="bytes", request_timeout=self._request_timeout)
-                content = bytes(file_bytes)
+        while pending_components:
+            component = pending_components.popleft()
+            if component in ("", "."):
+                continue
+            if component == "..":
+                if resolved_path == execution_root:
+                    raise ValueError(f"E2B output source target is outside E2B execution root: {source_path}")
+                resolved_path = resolved_path.parent
+                final_info = None
+                continue
 
-                # Save with original filename directly in output_dir
-                local_path = output_dir_path / Path(env_path).name
+            candidate = resolved_path / component
+            info = await self._sbx.files.get_info(candidate.as_posix())
+            if info.symlink_target is None:
+                resolved_path = candidate
+                final_info = info
+                continue
 
-                # Write file
-                local_path.write_bytes(content)
+            if candidate in visited_symlinks:
+                raise ValueError(f"E2B output source contains a symlink cycle: {source_path}")
+            visited_symlinks.add(candidate)
+            final_info = None
 
-                result.saved.append(
-                    SavedFile(
-                        source_path=env_path,
-                        output_path=local_path,
-                        size=len(content),
-                    ),
-                )
-                logger.debug("Saved file: %s -> %s (%d bytes)", env_path, local_path, len(content))
+            target = PurePosixPath(info.symlink_target)
+            if target.is_absolute():
+                try:
+                    target = target.relative_to(execution_root)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"E2B output source target is outside E2B execution root: {info.symlink_target}"
+                    ) from exc
+                resolved_path = execution_root
+            pending_components.extendleft(reversed(target.parts))
 
-            except Exception as exc:
-                result.failed[env_path] = str(exc)
-                logger.exception("Failed to save execution environment file: %s", env_path)
+        if final_info is None:
+            final_info = await self._sbx.files.get_info(resolved_path.as_posix())
+        return final_info, resolved_path.as_posix()
 
-        return result
+    async def validate_output_destination(self, destination: str, output_root: Path | str) -> frozenset[str]:
+        """Validate and identify a cross-environment destination beneath its requested root."""
+        if self._sbx is None:
+            raise RuntimeError("ExecutionEnvironment not started.")
+
+        command = f"realpath -zm -- {shlex.quote(str(output_root))} {shlex.quote(destination)}"
+        result = await self._sbx.commands.run(
+            command,
+            timeout=self._shell_timeout,
+            request_timeout=self._request_timeout,
+        )
+        resolved_paths = [path for path in result.stdout.split("\0") if path]
+        if len(resolved_paths) != 2:
+            raise ValueError("Could not resolve cross-environment output destination")
+
+        resolved_root, resolved_destination = map(PurePosixPath, resolved_paths)
+        try:
+            resolved_destination.relative_to(resolved_root)
+        except ValueError as exc:
+            raise ValueError(f"Output destination escapes output directory: {destination}") from exc
+
+        identities = {f"path:{resolved_destination.as_posix()}"}
+        if await self._sbx.files.exists(destination):
+            stat_result = await self._sbx.commands.run(
+                f"stat -Lc %d:%i -- {shlex.quote(destination)}",
+                timeout=self._shell_timeout,
+                request_timeout=self._request_timeout,
+            )
+            identities.add(f"stat:{stat_result.stdout.strip()}")
+        return frozenset(identities)
 
     async def upload_files(
         self,

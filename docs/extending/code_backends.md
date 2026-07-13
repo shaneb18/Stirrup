@@ -79,6 +79,29 @@ class SimpleExecProvider(CodeExecToolProvider):
             f.write(content)
 ```
 
+## Output Paths
+
+`save_output_files()` preserves safe relative paths below the requested output
+directory. For example, `left/report.txt` and `right/report.txt` remain distinct
+instead of both becoming `report.txt`. Traversal and destination collisions are
+reported in `SaveOutputFilesResult.failed`; existing valid files are never
+silently overwritten by another requested output. Absolute source paths are
+accepted only when they are beneath a backend-declared root; unmatched POSIX,
+Windows-drive, and UNC paths are rejected rather than flattened to a basename.
+
+Custom backends with absolute sandbox paths should override
+`output_source_roots()` so paths beneath a known sandbox root can be preserved
+relative to that root. If backend metadata exposes symlink targets, override
+`validate_output_source()` to inspect every source path component, ensure every
+resolved target stays inside an execution root before the output is read, and
+return the validated path to read.
+Backends that support
+cross-environment transfers should also override `validate_output_destination()`
+when their filesystem can resolve symlinks or aliases differently from a lexical
+path comparison. The method must reject destinations outside `output_root` and
+return every canonical identity needed to detect two paths that refer to the
+same destination.
+
 ## Command Allowlist
 
 Restrict what commands can be executed:
