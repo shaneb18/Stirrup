@@ -14,15 +14,33 @@ from e2b import InvalidArgumentException, TimeoutException
 from e2b.sandbox.filesystem.filesystem import FileType
 from e2b_code_interpreter import CommandExitException
 
+from stirrup.core.cache import CacheManager, CacheState
 from stirrup.tools.code_backends.e2b import E2BCodeExecToolProvider
 from stirrup.tools.code_backends.local import LocalCodeExecToolProvider
 
 
-def _mock_file_info(*, symlink_target: str | None = None, file_type: FileType = FileType.FILE) -> MagicMock:
+def _mock_file_info(
+    *,
+    path: str = "",
+    symlink_target: str | None = None,
+    file_type: FileType = FileType.FILE,
+    mode: int = 0o644,
+) -> MagicMock:
     info = MagicMock()
+    info.path = path
     info.type = file_type
     info.symlink_target = symlink_target
+    info.mode = mode
     return info
+
+
+def _is_case_sensitive(directory: Path) -> bool:
+    probe = directory / "StirrupCaseProbe"
+    probe.write_text("probe")
+    try:
+        return not (directory / "stirrupcaseprobe").exists()
+    finally:
+        probe.unlink()
 
 
 @pytest.fixture
@@ -130,6 +148,184 @@ class TestE2BCodeExecToolProvider:
                 # Disallowed command
                 result = await provider.run_command("rm -rf /")
                 assert result.error_kind == "command_not_allowed"
+
+    async def test_export_managed_snapshot_preserves_entries(
+        self,
+        mock_sandbox: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """Remote snapshots materialize files and empty directories."""
+        provider = E2BCodeExecToolProvider()
+        provider._sbx = mock_sandbox  # noqa: SLF001
+        mock_sandbox.commands.run.return_value.stdout = ""
+        mock_sandbox.files.list = AsyncMock(
+            side_effect=lambda path: {
+                "/home/user": [
+                    _mock_file_info(path="/home/user/empty", file_type=FileType.DIR, mode=0o750),
+                    _mock_file_info(path="/home/user/value.txt", mode=0o751),
+                ],
+                "/home/user/empty": [],
+            }[path]
+        )
+        mock_sandbox.files.read = AsyncMock(return_value=b"cached")
+
+        snapshot = tmp_path / "snapshot"
+        await provider.export_managed_snapshot(snapshot)
+
+        assert (snapshot / "empty").is_dir()
+        assert (snapshot / "value.txt").read_bytes() == b"cached"
+
+    async def test_export_managed_snapshot_rejects_unsupported_entry(
+        self,
+        mock_sandbox: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """E2B refuses to select a snapshot it cannot later reproduce."""
+        provider = E2BCodeExecToolProvider()
+        provider._sbx = mock_sandbox  # noqa: SLF001
+        mock_sandbox.commands.run.return_value.stdout = "/home/user/unsupported-link\n"
+        mock_sandbox.files.list = AsyncMock()
+
+        with pytest.raises(ValueError, match="unsupported entry"):
+            await provider.export_managed_snapshot(tmp_path / "snapshot")
+
+        mock_sandbox.files.list.assert_not_awaited()
+
+    async def test_export_managed_snapshot_preserves_or_rejects_case_distinct_files(
+        self,
+        mock_sandbox: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """A host snapshot never silently collapses distinct remote paths."""
+        provider = E2BCodeExecToolProvider()
+        provider._sbx = mock_sandbox  # noqa: SLF001
+        mock_sandbox.commands.run.return_value.stdout = ""
+        mock_sandbox.files.list = AsyncMock(
+            return_value=[
+                _mock_file_info(path="/home/user/CaseName.txt"),
+                _mock_file_info(path="/home/user/casename.txt"),
+            ]
+        )
+        mock_sandbox.files.read = AsyncMock(
+            side_effect=lambda path, **_kwargs: {
+                "/home/user/CaseName.txt": b"UPPER",
+                "/home/user/casename.txt": b"lower",
+            }[path]
+        )
+        snapshot = tmp_path / "snapshot"
+
+        if _is_case_sensitive(tmp_path):
+            await provider.export_managed_snapshot(snapshot)
+            assert (snapshot / "CaseName.txt").read_bytes() == b"UPPER"
+            assert (snapshot / "casename.txt").read_bytes() == b"lower"
+        else:
+            with pytest.raises(ValueError, match="collides on the destination filesystem"):
+                await provider.export_managed_snapshot(snapshot)
+
+    async def test_snapshot_permissions_survive_cache_generation_copy_and_restore(
+        self,
+        mock_sandbox: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """Restrictive remote modes do not make the locally cached snapshot unreadable."""
+        source = E2BCodeExecToolProvider()
+        source._sbx = mock_sandbox  # noqa: SLF001
+        mock_sandbox.commands.run.return_value.stdout = ""
+        mock_sandbox.files.list = AsyncMock(
+            side_effect=lambda path: {
+                "/home/user": [
+                    _mock_file_info(path="/home/user/locked", file_type=FileType.DIR, mode=0o111),
+                    _mock_file_info(path="/home/user/run.sh", mode=0o111),
+                ],
+                "/home/user/locked": [
+                    _mock_file_info(path="/home/user/locked/secret.bin", mode=0o000),
+                ],
+            }[path]
+        )
+        mock_sandbox.files.read = AsyncMock(
+            side_effect=lambda path, **_kwargs: {
+                "/home/user/locked/secret.bin": b"secret",
+                "/home/user/run.sh": b"#!/bin/sh\n",
+            }[path]
+        )
+
+        exported = tmp_path / "exported"
+        await source.export_managed_snapshot(exported)
+
+        cache = CacheManager(cache_base_dir=tmp_path / "cache")
+        task_hash = "permission-round-trip"
+        cache.save_state(
+            task_hash,
+            CacheState(msgs=[], full_msg_history=[], task_hash=task_hash),
+            exported,
+        )
+        restored = tmp_path / "restored"
+        assert cache.load_state(task_hash, restore_files_to=restored) is not None
+        assert (restored / "locked" / "secret.bin").read_bytes() == b"secret"
+        assert (restored / "run.sh").read_bytes() == b"#!/bin/sh\n"
+
+        target_sandbox = MagicMock()
+        target_sandbox.files = MagicMock()
+        target_sandbox.files.list = AsyncMock(return_value=[])
+        target_sandbox.files.remove = AsyncMock()
+        target_sandbox.files.make_dir = AsyncMock()
+        target_sandbox.files.write = AsyncMock()
+        target_sandbox.commands = MagicMock()
+        target_sandbox.commands.run = AsyncMock(return_value=MagicMock(exit_code=0, stdout="", stderr=""))
+        target = E2BCodeExecToolProvider()
+        target._sbx = target_sandbox  # noqa: SLF001
+
+        await target.replace_managed_snapshot(restored)
+
+        target_sandbox.files.make_dir.assert_awaited_once()
+        assert target_sandbox.files.make_dir.await_args.args == ("/home/user/locked",)
+        assert target_sandbox.files.write.await_count == 2
+        assert {entry.args[:2] for entry in target_sandbox.files.write.await_args_list} == {
+            ("/home/user/locked/secret.bin", b"secret"),
+            ("/home/user/run.sh", b"#!/bin/sh\n"),
+        }
+        assert target_sandbox.commands.run.await_count == 3
+        assert {entry.args[0] for entry in target_sandbox.commands.run.await_args_list} == {
+            "chmod 0 -- /home/user/locked/secret.bin",
+            "chmod 111 -- /home/user/locked",
+            "chmod 111 -- /home/user/run.sh",
+        }
+
+    async def test_export_managed_snapshot_rejects_reserved_metadata_path(
+        self,
+        mock_sandbox: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """A user file cannot be overwritten by E2B snapshot metadata."""
+        provider = E2BCodeExecToolProvider()
+        provider._sbx = mock_sandbox  # noqa: SLF001
+        mock_sandbox.commands.run.return_value.stdout = ""
+        mock_sandbox.files.list = AsyncMock(
+            return_value=[_mock_file_info(path="/home/user/.stirrup-e2b-snapshot.json")]
+        )
+
+        with pytest.raises(ValueError, match="reserved snapshot metadata path"):
+            await provider.export_managed_snapshot(tmp_path / "snapshot")
+
+    async def test_replace_managed_snapshot_rejects_malformed_metadata_before_clearing_remote_files(
+        self,
+        mock_sandbox: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """Corrupt E2B metadata cannot clear a fresh sandbox before restore fails."""
+        snapshot = tmp_path / "snapshot"
+        snapshot.mkdir()
+        (snapshot / ".stirrup-e2b-snapshot.json").write_text("{not json")
+        mock_sandbox.files.list = AsyncMock(return_value=[])
+        mock_sandbox.files.remove = AsyncMock()
+        provider = E2BCodeExecToolProvider()
+        provider._sbx = mock_sandbox  # noqa: SLF001
+
+        with pytest.raises(ValueError, match="metadata"):
+            await provider.replace_managed_snapshot(snapshot)
+
+        mock_sandbox.files.list.assert_not_awaited()
+        mock_sandbox.files.remove.assert_not_awaited()
 
     async def test_save_output_files(self, mock_sandbox: MagicMock, temp_output_dir: Path) -> None:
         """Test saving files from E2B sandbox."""

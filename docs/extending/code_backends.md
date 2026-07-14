@@ -19,6 +19,14 @@ All code execution backends extend [`CodeExecToolProvider`][stirrup.tools.code_b
 | `list_files` | List files recursively below a directory |
 | `view_image` | Read an image into an `ImageContentBlock` |
 
+Backends whose managed working root is not exposed through `temp_dir` must also
+implement `export_managed_snapshot()` and `replace_managed_snapshot()` for cache
+resume. The export must include files and directories, and must reject symlinks
+or other entry types the backend cannot restore exactly. Replacement validates
+the complete snapshot before clearing the managed root, then recreates
+directories before writing files. Backends with a host-mounted `temp_dir` keep
+using Stirrup's Path-based snapshot handling and do not need these methods.
+
 The base class provides:
 
 - `get_code_exec_tool()` - Returns the standard `code_exec` tool

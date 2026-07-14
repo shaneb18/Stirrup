@@ -1,10 +1,12 @@
 """E2B cloud execution environment backend for code execution."""
 
+import json
 import shlex
 from collections import deque
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path, PurePosixPath
+from stat import S_IMODE
 from typing import Self
 
 from pydantic import ValidationError
@@ -30,11 +32,79 @@ from .base import (
     CommandResult,
     UploadedFile,
     UploadFilesResult,
+    _managed_snapshot_entries,
 )
 
 logger = logging.getLogger(__name__)
 
 E2B_WORKING_DIR = "/home/user"
+_E2B_SNAPSHOT_MANIFEST = ".stirrup-e2b-snapshot.json"
+_E2B_SNAPSHOT_FORMAT = "stirrup-e2b-managed-root"
+_E2B_SNAPSHOT_VERSION = 1
+
+
+def _read_e2b_snapshot_metadata(source: Path) -> tuple[list[Path], list[Path], dict[str, int]]:
+    """Validate a staged E2B snapshot and return its user entries and modes."""
+    directories, files = _managed_snapshot_entries(source)
+    manifest_path = Path(_E2B_SNAPSHOT_MANIFEST)
+    if manifest_path not in files:
+        raise ValueError("E2B snapshot metadata is missing")
+
+    try:
+        with (source / manifest_path).open(encoding="utf-8") as manifest_file:
+            metadata = json.load(manifest_file)
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("E2B snapshot metadata is unreadable or malformed") from error
+
+    if not isinstance(metadata, dict) or set(metadata) != {"format", "version", "entries"}:
+        raise ValueError("E2B snapshot metadata has an invalid structure")
+    version = metadata["version"]
+    if (
+        metadata["format"] != _E2B_SNAPSHOT_FORMAT
+        or isinstance(version, bool)
+        or not isinstance(version, int)
+        or version != _E2B_SNAPSHOT_VERSION
+    ):
+        raise ValueError("E2B snapshot metadata uses an unsupported format or version")
+    if not isinstance(metadata["entries"], list):
+        raise ValueError("E2B snapshot metadata entries must be a list")
+
+    expected_entries: dict[str, str] = {}
+    modes: dict[str, int] = {}
+    for entry in metadata["entries"]:
+        if not isinstance(entry, dict) or set(entry) != {"path", "kind", "mode"}:
+            raise ValueError("E2B snapshot metadata contains an invalid entry")
+        raw_path = entry["path"]
+        kind = entry["kind"]
+        mode = entry["mode"]
+        if not isinstance(raw_path, str):
+            raise ValueError("E2B snapshot metadata contains a non-string path")
+        relative_path = PurePosixPath(raw_path)
+        if (
+            not relative_path.parts
+            or relative_path.is_absolute()
+            or ".." in relative_path.parts
+            or relative_path.as_posix() != raw_path
+            or raw_path == _E2B_SNAPSHOT_MANIFEST
+        ):
+            raise ValueError(f"E2B snapshot metadata contains an unsafe path: {raw_path!r}")
+        if kind not in {"file", "directory"}:
+            raise ValueError(f"E2B snapshot metadata contains an invalid entry kind: {kind!r}")
+        if isinstance(mode, bool) or not isinstance(mode, int) or not 0 <= mode <= 0o7777:
+            raise ValueError(f"E2B snapshot metadata contains an invalid mode for {raw_path!r}")
+        if raw_path in expected_entries:
+            raise ValueError(f"E2B snapshot metadata contains a duplicate path: {raw_path!r}")
+        expected_entries[raw_path] = kind
+        modes[raw_path] = mode
+
+    user_files = [path for path in files if path != manifest_path]
+    actual_entries = {
+        **{path.as_posix(): "directory" for path in directories},
+        **{path.as_posix(): "file" for path in user_files},
+    }
+    if actual_entries != expected_entries:
+        raise ValueError("E2B snapshot metadata does not match the staged files and directories")
+    return directories, user_files, modes
 
 
 def make_create_gate(max_rate: float, time_period: float = 1) -> AbstractAsyncContextManager[object]:
@@ -290,6 +360,126 @@ class E2BCodeExecToolProvider(CodeExecToolProvider):
                 if rel_path:
                     files.append(rel_path)
         return files
+
+    async def export_managed_snapshot(self, destination: Path) -> None:
+        """Materialize all restorable entries from the sandbox working root."""
+        if self._sbx is None:
+            raise RuntimeError("ExecutionEnvironment not started.")
+
+        unsupported = await self._sbx.commands.run(
+            f"find {shlex.quote(E2B_WORKING_DIR)} -mindepth 1 ! -type f ! -type d -print -quit",
+            timeout=self._shell_timeout,
+            request_timeout=self._request_timeout,
+        )
+        if unsupported.stdout.strip():
+            raise ValueError(
+                "E2B cache snapshots support only regular files and directories; "
+                f"unsupported entry: {unsupported.stdout.strip()!r}"
+            )
+
+        managed_root = PurePosixPath(E2B_WORKING_DIR)
+        pending_directories = deque([E2B_WORKING_DIR])
+        directories: list[tuple[PurePosixPath, int]] = []
+        files: list[tuple[PurePosixPath, str, int]] = []
+        seen: set[PurePosixPath] = set()
+        while pending_directories:
+            directory = pending_directories.popleft()
+            for entry in await self._sbx.files.list(directory):
+                entry_path = PurePosixPath(entry.path)
+                try:
+                    relative_path = entry_path.relative_to(managed_root)
+                except ValueError as exc:
+                    raise ValueError(f"E2B snapshot entry is outside the managed root: {entry.path}") from exc
+                if not relative_path.parts or ".." in relative_path.parts or relative_path in seen:
+                    raise ValueError(f"E2B snapshot returned an invalid or duplicate entry: {entry.path}")
+                if relative_path.as_posix() == _E2B_SNAPSHOT_MANIFEST:
+                    raise ValueError(
+                        f"E2B snapshot contains the reserved snapshot metadata path: {_E2B_SNAPSHOT_MANIFEST}"
+                    )
+                seen.add(relative_path)
+                if entry.symlink_target is not None:
+                    raise ValueError(f"E2B cache snapshots do not support symbolic links: {relative_path}")
+                if entry.type == FileType.DIR:
+                    directories.append((relative_path, S_IMODE(entry.mode)))
+                    pending_directories.append(entry.path)
+                elif entry.type == FileType.FILE:
+                    files.append((relative_path, entry.path, S_IMODE(entry.mode)))
+                else:
+                    raise ValueError(f"E2B cache snapshots do not support this entry type: {relative_path}")
+
+        destination.mkdir(parents=True, exist_ok=True)
+        if any(destination.iterdir()):
+            raise ValueError(f"Managed snapshot destination must be empty: {destination}")
+        for relative_path, _mode in sorted(
+            directories,
+            key=lambda item: (len(item[0].parts), item[0].as_posix()),
+        ):
+            (destination / Path(*relative_path.parts)).mkdir(parents=True)
+        for relative_path, remote_path, _mode in sorted(files, key=lambda item: item[0].as_posix()):
+            local_path = destination / Path(*relative_path.parts)
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            content = await self.read_file_bytes(remote_path)
+            try:
+                with local_path.open("xb") as snapshot_file:
+                    snapshot_file.write(content)
+            except FileExistsError as error:
+                raise ValueError(
+                    f"E2B snapshot entry {relative_path.as_posix()!r} collides on the destination filesystem"
+                ) from error
+
+        metadata_entries = [
+            {"path": relative_path.as_posix(), "kind": "directory", "mode": mode} for relative_path, mode in directories
+        ]
+        metadata_entries.extend(
+            {"path": relative_path.as_posix(), "kind": "file", "mode": mode}
+            for relative_path, _remote_path, mode in files
+        )
+        metadata = {
+            "format": _E2B_SNAPSHOT_FORMAT,
+            "version": _E2B_SNAPSHOT_VERSION,
+            "entries": sorted(metadata_entries, key=lambda entry: entry["path"]),
+        }
+        try:
+            with (destination / _E2B_SNAPSHOT_MANIFEST).open("x", encoding="utf-8") as manifest_file:
+                json.dump(metadata, manifest_file, sort_keys=True, separators=(",", ":"))
+        except FileExistsError as error:
+            raise ValueError(
+                f"E2B snapshot metadata path {_E2B_SNAPSHOT_MANIFEST!r} collides on the destination filesystem"
+            ) from error
+
+    async def _restore_remote_mode(self, remote_path: str, mode: int) -> None:
+        """Apply one cached POSIX mode and fail rather than silently degrading it."""
+        if self._sbx is None:
+            raise RuntimeError("ExecutionEnvironment not started.")
+        result = await self._sbx.commands.run(
+            f"chmod {mode:o} -- {shlex.quote(remote_path)}",
+            timeout=self._shell_timeout,
+            request_timeout=self._request_timeout,
+        )
+        if result.exit_code != 0:
+            raise RuntimeError(f"Could not restore permissions for {remote_path}: {result.stderr}")
+
+    async def replace_managed_snapshot(self, source: Path) -> None:
+        """Validate and exactly replace the sandbox working root."""
+        if self._sbx is None:
+            raise RuntimeError("ExecutionEnvironment not started.")
+
+        directories, files, modes = _read_e2b_snapshot_metadata(source)
+        entries = await self._sbx.files.list(E2B_WORKING_DIR)
+        for entry in entries:
+            await self._sbx.files.remove(entry.path)
+        for relative_path in directories:
+            remote_path = (PurePosixPath(E2B_WORKING_DIR) / PurePosixPath(relative_path.as_posix())).as_posix()
+            await self._sbx.files.make_dir(remote_path, request_timeout=self._request_timeout)
+        for relative_path in files:
+            remote_path = (PurePosixPath(E2B_WORKING_DIR) / PurePosixPath(relative_path.as_posix())).as_posix()
+            await self.write_file_bytes(remote_path, (source / relative_path).read_bytes())
+        for relative_path in files:
+            remote_path = (PurePosixPath(E2B_WORKING_DIR) / PurePosixPath(relative_path.as_posix())).as_posix()
+            await self._restore_remote_mode(remote_path, modes[relative_path.as_posix()])
+        for relative_path in reversed(directories):
+            remote_path = (PurePosixPath(E2B_WORKING_DIR) / PurePosixPath(relative_path.as_posix())).as_posix()
+            await self._restore_remote_mode(remote_path, modes[relative_path.as_posix()])
 
     async def run_command(self, cmd: str, *, timeout: int | None = None) -> CommandResult:
         """Execute command in E2B execution environment, returning raw CommandResult.

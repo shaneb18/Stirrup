@@ -23,6 +23,29 @@ SHELL_TIMEOUT = 60 * 5
 _SHELL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
+def _managed_snapshot_entries(root: Path) -> tuple[list[Path], list[Path]]:
+    """Return validated directory and file paths relative to a snapshot root."""
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f"Managed snapshot root must be a real directory: {root}")
+
+    directories: list[Path] = []
+    files: list[Path] = []
+    for path in root.rglob("*"):
+        relative_path = path.relative_to(root)
+        if path.is_symlink():
+            raise ValueError(f"Managed snapshots do not support symbolic links: {relative_path}")
+        if path.is_dir():
+            directories.append(relative_path)
+        elif path.is_file():
+            files.append(relative_path)
+        else:
+            raise ValueError(f"Managed snapshots do not support this entry type: {relative_path}")
+
+    directories.sort(key=lambda path: (len(path.parts), path.as_posix()))
+    files.sort(key=lambda path: path.as_posix())
+    return directories, files
+
+
 def _safe_output_relative_path(
     source_path: str,
     *,
@@ -540,6 +563,10 @@ class CodeExecToolProvider(ToolProvider, ABC):
     - read_file_bytes(): Read file content as bytes from the environment
     - write_file_bytes(): Write bytes to a file in the environment
 
+    Providers without a host-mounted ``temp_dir`` must also implement:
+    - export_managed_snapshot(): Materialize files and directories in a local snapshot
+    - replace_managed_snapshot(): Exactly restore a local snapshot into the managed root
+
     Default implementations are provided for:
     - save_output_files(): Save files to local dir or another exec env (uses primitives)
     - upload_files(): Upload files from local or another exec env (uses primitives)
@@ -711,6 +738,28 @@ class CodeExecToolProvider(ToolProvider, ABC):
 
         """
         ...
+
+    async def export_managed_snapshot(self, destination: Path) -> None:
+        """Materialize the managed root when ``temp_dir`` is unavailable.
+
+        Implementations must include files and directories and reject symlinks or
+        other entry types they cannot restore exactly. Host-mounted providers do
+        not use this fallback.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement export_managed_snapshot() to support remote cache snapshots"
+        )
+
+    async def replace_managed_snapshot(self, source: Path) -> None:
+        """Replace the managed root when ``temp_dir`` is unavailable.
+
+        Implementations must validate the complete snapshot before clearing the
+        managed root, then recreate directories before writing files. Provider
+        infrastructure outside the managed root must remain untouched.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement replace_managed_snapshot() to support remote cache restore"
+        )
 
     def output_source_roots(self) -> tuple[Path | str, ...]:
         """Return absolute execution roots accepted when resolving output paths."""

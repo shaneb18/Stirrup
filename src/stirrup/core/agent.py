@@ -5,10 +5,12 @@ import inspect
 import logging
 import re
 import signal
+import tempfile
+from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from itertools import chain, takewhile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import perf_counter
 from types import TracebackType
 from typing import Annotated, Any, overload
@@ -21,7 +23,7 @@ from stirrup.constants import (
     CONTEXT_SUMMARIZATION_CUTOFF,
     TURNS_REMAINING_WARNING_THRESHOLD,
 )
-from stirrup.core.cache import CacheManager, CacheState, compute_task_hash
+from stirrup.core.cache import CacheFileIdentity, CacheManager, CacheState, compute_task_hash
 from stirrup.core.exceptions import ContextOverflowError
 from stirrup.core.models import (
     AssistantMessage,
@@ -44,7 +46,7 @@ from stirrup.core.models import (
 from stirrup.prompts import MESSAGE_SUMMARIZER, MESSAGE_SUMMARIZER_BRIDGE_TEMPLATE
 from stirrup.skills import SkillMetadata, format_skills_section, load_skills_metadata
 from stirrup.tools import DEFAULT_TOOLS
-from stirrup.tools.code_backends.base import CodeExecToolProvider
+from stirrup.tools.code_backends.base import CodeExecToolProvider, UploadedFile
 from stirrup.tools.code_backends.local import LocalCodeExecToolProvider
 from stirrup.tools.finish import SIMPLE_FINISH_TOOL
 from stirrup.tools.finish import FinishParams as SimpleFinishParams
@@ -84,6 +86,8 @@ class SessionState:
     depth: int = 0
     exec_env_owned: bool = True  # Whether this session owns (and should cleanup) the exec_env
     uploaded_file_paths: list[str] = field(default_factory=list)  # Paths of files uploaded to exec_env
+    cache_input_files: list[CacheFileIdentity] = field(default_factory=list)
+    cache_skill_files: list[CacheFileIdentity] = field(default_factory=list)
     skills_metadata: list[SkillMetadata] = field(default_factory=list)  # Loaded skills metadata
     logger: AgentLoggerBase | None = None  # Logger for pause/resume during user input
 
@@ -135,23 +139,146 @@ def _num_turns_remaining_msg(number_of_turns_remaining: int) -> TurnWarningMessa
     )
 
 
+def _as_posix_path(path: str | Path) -> PurePosixPath:
+    return PurePosixPath(str(path).replace("\\", "/"))
+
+
+def _uploaded_input_relative_name(
+    uploaded_file: UploadedFile,
+    source_roots: list[str | Path],
+    *,
+    preserve_relative_roots: bool,
+) -> str:
+    """Map an uploaded source to the safe path visible in the logical input set."""
+    source_path = _as_posix_path(uploaded_file.source_path)
+    destination_path = _as_posix_path(uploaded_file.dest_path)
+    candidates: list[PurePosixPath] = []
+    for source_root_value in source_roots:
+        source_root = _as_posix_path(source_root_value)
+        logical_root = (
+            source_root
+            if preserve_relative_roots and not source_root.is_absolute()
+            else PurePosixPath(source_root.name)
+        )
+        if source_path == source_root:
+            relative_path = logical_root
+        else:
+            try:
+                path_within_root = source_path.relative_to(source_root)
+            except ValueError:
+                continue
+            relative_path = logical_root / path_within_root if logical_root.parts else path_within_root
+        candidates.append(relative_path)
+
+    if not candidates:
+        raise ValueError(f"Uploaded input source was not under a requested input root: {uploaded_file.source_path}")
+
+    matching_candidates = [
+        candidate
+        for candidate in candidates
+        if len(candidate.parts) <= len(destination_path.parts)
+        and destination_path.parts[-len(candidate.parts) :] == candidate.parts
+    ]
+    if matching_candidates:
+        return max(matching_candidates, key=lambda candidate: len(candidate.parts)).as_posix()
+    return min(candidates, key=lambda candidate: candidate.as_posix()).as_posix()
+
+
+async def _fingerprint_uploaded_inputs(
+    exec_env: CodeExecToolProvider,
+    uploaded_files: list[UploadedFile],
+    source_roots: list[str | Path],
+    *,
+    preserve_relative_roots: bool = False,
+) -> list[CacheFileIdentity]:
+    """Fingerprint the bytes in the execution environment, never the mutable source."""
+    identities: list[CacheFileIdentity] = []
+    for uploaded_file in uploaded_files:
+        content = await exec_env.read_file_bytes(uploaded_file.dest_path)
+        identities.append(
+            CacheFileIdentity.from_content(
+                _uploaded_input_relative_name(
+                    uploaded_file,
+                    source_roots,
+                    preserve_relative_roots=preserve_relative_roots,
+                ),
+                content,
+            )
+        )
+    return identities
+
+
+async def _fingerprint_uploaded_skills(
+    exec_env: CodeExecToolProvider,
+    uploaded_files: list[UploadedFile],
+    source_root: str | Path,
+) -> list[CacheFileIdentity]:
+    """Fingerprint uploaded skill bytes using paths relative to the skills root."""
+    normalized_root = _as_posix_path(source_root)
+    identities: list[CacheFileIdentity] = []
+    for uploaded_file in uploaded_files:
+        source_path = _as_posix_path(uploaded_file.source_path)
+        try:
+            relative_name = source_path.relative_to(normalized_root).as_posix()
+        except ValueError as exc:
+            raise ValueError(
+                f"Uploaded skill was not under the requested skills root: {uploaded_file.source_path}"
+            ) from exc
+        content = await exec_env.read_file_bytes(uploaded_file.dest_path)
+        identities.append(CacheFileIdentity.from_content(relative_name, content))
+    return identities
+
+
+async def _fingerprint_shared_inputs(
+    exec_env: CodeExecToolProvider,
+    input_paths: list[str | Path],
+) -> list[CacheFileIdentity]:
+    """Fingerprint subagent inputs already present in its shared execution environment."""
+    identities: list[CacheFileIdentity] = []
+    for input_path_value in input_paths:
+        input_path = _as_posix_path(input_path_value)
+        contextual_path = PurePosixPath(*input_path.parts[1:]) if input_path.is_absolute() else input_path
+        if await exec_env.is_directory(input_path.as_posix()):
+            for relative_file in await exec_env.list_files(input_path.as_posix()):
+                relative_file_path = _as_posix_path(relative_file)
+                environment_path = input_path / relative_file_path
+                relative_name = contextual_path / relative_file_path
+                content = await exec_env.read_file_bytes(environment_path.as_posix())
+                identities.append(CacheFileIdentity.from_content(relative_name.as_posix(), content))
+        else:
+            content = await exec_env.read_file_bytes(input_path.as_posix())
+            identities.append(CacheFileIdentity.from_content(contextual_path.as_posix(), content))
+    return identities
+
+
 def _handle_text_only_tool_responses(tool_messages: list[ToolMessage]) -> tuple[list[ToolMessage], list[UserMessage]]:
-    """Extract image blocks from tool messages and convert them to user messages for text-only models."""
+    """Return an idempotent text-only representation without mutating inputs."""
+    transformed_tool_messages: list[ToolMessage] = []
     user_messages: list[UserMessage] = []
     for tm in tool_messages:
+        transformed_content = tm.content
         if isinstance(tm.content, list):
-            for idx, block in enumerate(tm.content):
+            content_blocks: list[str | ImageContentBlock] = []
+            found_image = False
+            for block in tm.content:
                 if isinstance(block, ImageContentBlock):
+                    found_image = True
                     user_messages.append(
                         UserMessage(content=[f"Here is the image for tool call {tm.tool_call_id}", block]),
                     )
-                    tm.content[idx] = f"Done! The User will provide the image for tool call {tm.tool_call_id}"
+                    content_blocks.append(f"Done! The User will provide the image for tool call {tm.tool_call_id}")
                 elif isinstance(block, str):
-                    continue
+                    content_blocks.append(block)
                 else:
                     raise NotImplementedError(f"Unsupported content block: {type(block)}")
+            if found_image:
+                transformed_content = content_blocks
 
-    return tool_messages, user_messages
+        transformed_tool_messages.append(
+            tm if transformed_content is tm.content else tm.model_copy(update={"content": transformed_content})
+        )
+
+    return transformed_tool_messages, user_messages
 
 
 def _normalize_finish_tools[FinishParams: BaseModel, FinishMeta](
@@ -392,9 +519,9 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
             block_successive_assistant_messages: If True (default), automatically inject a continue
                                                message when assistant responds without tool calls to
                                                prevent successive assistant messages.
-            recover_from_context_overflow: If True (default), drop one completed turn and retry when
-                                           the model reports a context overflow. If the original
-                                           prompt still overflows, the context error is raised.
+            recover_from_context_overflow: If True (default), summarize accepted turns and retry when
+                                           the model reports a context overflow. If the summary cannot
+                                           fit, preserve accepted context and raise for a later resume.
             share_parent_exec_env: When True and used as a subagent, share the parent's code
                                    execution environment instead of creating a new one. This
                                    provides better performance (no file copying) and allows
@@ -518,7 +645,9 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                        to the agent. Skills are uploaded to the execution environment
                        and their metadata is included in the system prompt.
             resume: If True, attempt to resume from cached state if available.
-                   The cache is identified by hashing the init_msgs passed to run().
+                   The cache is identified by the initial messages, agent/model/system
+                   configuration, available tool names, uploaded input contents,
+                   and uploaded skill contents.
                    Cached state includes message history, current turn, and execution
                    environment files from a previous interrupted run.
             clear_cache_on_success: If True (default), automatically clear the cache
@@ -880,6 +1009,11 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
             if self._pending_input_files:
                 if not state.exec_env:
                     raise ValueError("input_files specified but no CodeExecToolProvider configured")
+                pending_input_paths = (
+                    [self._pending_input_files]
+                    if isinstance(self._pending_input_files, (str, Path))
+                    else list(self._pending_input_files)
+                )
 
                 logger.debug(
                     "[%s __aenter__] Uploading input files: %s, depth=%d, parent_exec_env=%s, parent_exec_env._temp_dir=%s, exec_env_owned=%s",
@@ -895,10 +1029,11 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                     if not state.exec_env_owned:
                         # SHARED EXEC ENV: Files already accessible - no transfer needed
                         # Just record the paths as "uploaded" for system prompt
-                        if isinstance(self._pending_input_files, (str, Path)):
-                            state.uploaded_file_paths = [str(self._pending_input_files)]
-                        else:
-                            state.uploaded_file_paths = [str(p) for p in self._pending_input_files]
+                        state.uploaded_file_paths = sorted(str(path) for path in pending_input_paths)
+                        state.cache_input_files = await _fingerprint_shared_inputs(
+                            state.exec_env,
+                            pending_input_paths,
+                        )
                         logger.debug(
                             "[%s __aenter__] Shared exec_env - files already accessible: %s",
                             self._name,
@@ -908,7 +1043,7 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                         # SEPARATE EXEC ENV: Read files from parent's exec env, write to subagent's exec env
                         # input_files are paths within the parent's environment
                         result = await state.exec_env.upload_files(
-                            *self._pending_input_files,
+                            *pending_input_paths,
                             source_env=state.parent_exec_env,
                         )
                         logger.debug(
@@ -917,9 +1052,15 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                             result.uploaded,
                             result.failed,
                         )
-                        state.uploaded_file_paths = [uf.dest_path for uf in result.uploaded]
+                        state.uploaded_file_paths = sorted(uf.dest_path for uf in result.uploaded)
                         if result.failed:
                             raise RuntimeError(f"Failed to upload files: {result.failed}")
+                        state.cache_input_files = await _fingerprint_uploaded_inputs(
+                            state.exec_env,
+                            result.uploaded,
+                            pending_input_paths,
+                            preserve_relative_roots=True,
+                        )
                 else:
                     # ROOT AGENT: Read files from local filesystem
                     resolved = self._resolve_input_files(self._pending_input_files)
@@ -930,9 +1071,14 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                         result.uploaded,
                         result.failed,
                     )
-                    state.uploaded_file_paths = [uf.dest_path for uf in result.uploaded]
+                    state.uploaded_file_paths = sorted(uf.dest_path for uf in result.uploaded)
                     if result.failed:
                         raise RuntimeError(f"Failed to upload files: {result.failed}")
+                    state.cache_input_files = await _fingerprint_uploaded_inputs(
+                        state.exec_env,
+                        result.uploaded,
+                        [path.resolve() for path in resolved],
+                    )
             self._pending_input_files = None  # Clear pending state
 
             # Upload skills directory if it exists and load metadata
@@ -941,7 +1087,12 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                 if skills_path.exists() and skills_path.is_dir():
                     if state.exec_env:
                         logger.debug("[%s __aenter__] Uploading skills directory: %s", self._name, skills_path)
-                        await state.exec_env.upload_files(skills_path, dest_dir="skills")
+                        result = await state.exec_env.upload_files(skills_path, dest_dir="skills")
+                        state.cache_skill_files = await _fingerprint_uploaded_skills(
+                            state.exec_env,
+                            result.uploaded,
+                            skills_path.resolve(),
+                        )
                     # Load skills metadata (even if no exec_env, for system prompt)
                     state.skills_metadata = load_skills_metadata(skills_path)
                     logger.debug("[%s __aenter__] Loaded %d skills", self._name, len(state.skills_metadata))
@@ -953,7 +1104,14 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                 # Transfer skills directory from parent's exec_env to sub-agent's exec_env
                 # (only if we have a separate exec_env)
                 if state.exec_env and parent_state.exec_env and state.exec_env_owned:
-                    await state.exec_env.upload_files("skills", source_env=parent_state.exec_env)
+                    result = await state.exec_env.upload_files("skills", source_env=parent_state.exec_env)
+                    state.cache_skill_files = await _fingerprint_uploaded_skills(
+                        state.exec_env,
+                        result.uploaded,
+                        "skills",
+                    )
+                elif not state.exec_env_owned:
+                    state.cache_skill_files = list(parent_state.cache_skill_files)
 
             # Configure and enter logger context
             self._logger.name = self._name
@@ -1000,38 +1158,52 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
         if state is None:
             raise RuntimeError("Agent session is not active")
 
-        try:
-            # Cache state on non-success exit (only at root level)
-            should_cache = (
-                state.depth == 0
-                and self._cache_on_interrupt
-                and (exc_type is not None or self._last_finish_params is None)
-                and self._current_task_hash is not None
-                and self._current_run_state is not None
-            )
+        finalization_error: BaseException | None = None
 
-            logger.debug(
-                "[%s __aexit__] Cache decision: should_cache=%s, depth=%d, exc_type=%s, "
-                "finish_params=%s, task_hash=%s, run_state=%s",
-                self._name,
-                should_cache,
-                state.depth,
-                exc_type,
-                self._last_finish_params is not None,
-                self._current_task_hash,
-                self._current_run_state is not None,
-            )
+        def record_finalization_error(phase: str, error: BaseException) -> None:
+            """Keep the first failure while allowing every cleanup phase to run."""
+            nonlocal finalization_error
+            note = f"Additional agent session failure during {phase}: {error!r}"
+            if exc_val is not None:
+                exc_val.add_note(note)
+            elif finalization_error is None:
+                finalization_error = error
+            else:
+                finalization_error.add_note(note)
 
-            if should_cache:
-                cache_manager = CacheManager(clear_on_success=self._clear_cache_on_success)
+        cache_manager = CacheManager(clear_on_success=self._clear_cache_on_success)
+        should_persist_cache = (
+            state.depth == 0
+            and self._cache_on_interrupt
+            and self._current_task_hash is not None
+            and self._current_run_state is not None
+        )
 
-                exec_env_dir = state.exec_env.temp_dir if state.exec_env else None
+        logger.debug(
+            "[%s __aexit__] Cache decision: should_persist=%s, depth=%d, exc_type=%s, "
+            "finish_params=%s, task_hash=%s, run_state=%s",
+            self._name,
+            should_persist_cache,
+            state.depth,
+            exc_type,
+            self._last_finish_params is not None,
+            self._current_task_hash,
+            self._current_run_state is not None,
+        )
 
-                # Explicit checks to keep type checker happy - should_cache condition guarantees these
+        # Persist the latest accepted state before output export, logger exit, or
+        # provider teardown. A terminal state is removed only after all of those
+        # fallible phases succeed.
+        if should_persist_cache:
+            remote_snapshot: tempfile.TemporaryDirectory[str] | None = None
+            try:
                 if self._current_task_hash is None or self._current_run_state is None:
-                    raise ValueError("Cache state is unexpectedly None after should_cache check")
-
-                # Temporarily block SIGINT during cache save to prevent interruption
+                    raise ValueError("Cache state is unexpectedly None after persistence check")
+                exec_env_dir = state.exec_env.temp_dir if state.exec_env else None
+                if state.exec_env is not None and exec_env_dir is None:
+                    remote_snapshot = tempfile.TemporaryDirectory(prefix="stirrup_cache_snapshot_")
+                    exec_env_dir = Path(remote_snapshot.name)
+                    await state.exec_env.export_managed_snapshot(exec_env_dir)
                 original_handler = signal.getsignal(signal.SIGINT)
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
                 try:
@@ -1043,12 +1215,18 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                 finally:
                     signal.signal(signal.SIGINT, original_handler)
                 self._logger.info(f"Cached state for task {self._current_task_hash}")
-            # Save files from finish_params.paths based on depth
+            except BaseException as error:
+                record_finalization_error("cache persistence", error)
+            finally:
+                if remote_snapshot is not None:
+                    remote_snapshot.cleanup()
+
+        # Save files from finish_params.paths based on depth.
+        try:
             if state.output_dir and self._last_finish_params and state.exec_env:
                 paths = getattr(self._last_finish_params, "paths", None)
                 if paths:
                     if state.depth == 0:
-                        # ROOT AGENT: Save to local filesystem
                         output_path = Path(state.output_dir)
                         output_path.mkdir(parents=True, exist_ok=True)
                         logger.debug(
@@ -1065,11 +1243,10 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                             len(result.saved),
                             len(result.failed),
                         )
+                        if result.failed:
+                            raise RuntimeError(f"Failed to export output files: {result.failed}")
                     else:
-                        # SUBAGENT: Handle file transfer based on exec_env ownership
                         if not state.exec_env_owned:
-                            # SHARED EXEC ENV: Files already in parent's env - no transfer needed
-                            # Just record the paths for reporting to parent
                             self._transferred_paths = list(paths)
                             logger.debug(
                                 "[%s] SUBAGENT (depth=%d, shared_exec_env): Files already in parent env: %s",
@@ -1078,7 +1255,6 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                                 self._transferred_paths,
                             )
                         elif state.parent_exec_env:
-                            # SEPARATE EXEC ENV: Transfer to parent's exec env
                             logger.debug(
                                 "[%s] SUBAGENT (depth=%d): Transferring %d file(s) to parent exec env: %s -> %s",
                                 self._name,
@@ -1090,7 +1266,6 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                             result = await state.exec_env.save_output_files(
                                 paths, state.output_dir, dest_env=state.parent_exec_env
                             )
-                            # Store transferred paths for returning to parent
                             self._transferred_paths = [str(sf.output_path) for sf in result.saved]
                             logger.debug(
                                 "[%s] SUBAGENT: Transferred %d file(s) to parent, failed %d. Paths: %s",
@@ -1100,40 +1275,71 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                                 self._transferred_paths,
                             )
                             if result.failed:
-                                logger.warning("Failed to transfer some files to parent env: %s", result.failed)
+                                raise RuntimeError(f"Failed to transfer output files to parent: {result.failed}")
                         else:
                             logger.warning(
                                 "Subagent at depth %d has exec_env but no parent_exec_env. "
                                 "Files will not be transferred.",
                                 state.depth,
                             )
-        finally:
-            try:
-                # Restore the process signal handler after the final overlapping
-                # root session exits.
-                if self._interrupt_handler_installed:
-                    _release_interrupt_handler()
-                    self._interrupt_handler_installed = False
-            finally:
-                try:
-                    # Exit logger context.
-                    self._logger.finish_params = self._last_finish_params
-                    self._logger.run_metadata = self._last_run_metadata
-                    self._logger.output_dir = str(state.output_dir) if state.output_dir else None
-                    self._logger.__exit__(exc_type, exc_val, exc_tb)
-                finally:
-                    # Reset active tools to static-only (remove session-initialized tools).
-                    self._active_tools = {tool.name: tool for tool in self._tools if isinstance(tool, Tool)}
-                    self._active_tools.update(self._finish_tools)
+        except BaseException as error:
+            record_finalization_error("output export", error)
 
-                    try:
-                        # Cleanup this session's async resources.
-                        await state.exit_stack.__aexit__(exc_type, exc_val, exc_tb)
-                    finally:
-                        if self._session_state_token is not None:
-                            _SESSION_STATE.reset(self._session_state_token)
-                            self._session_state_token = None
-                        self._session_state = None
+        if self._interrupt_handler_installed:
+            try:
+                _release_interrupt_handler()
+            except BaseException as error:
+                record_finalization_error("signal handler restoration", error)
+            finally:
+                self._interrupt_handler_installed = False
+
+        def current_exception() -> tuple[type[BaseException] | None, BaseException | None, TracebackType | None]:
+            error = exc_val if exc_val is not None else finalization_error
+            if error is None:
+                return None, None, None
+            return type(error), error, error.__traceback__
+
+        try:
+            self._logger.finish_params = self._last_finish_params
+            self._logger.run_metadata = self._last_run_metadata
+            self._logger.output_dir = str(state.output_dir) if state.output_dir else None
+            self._logger.__exit__(*current_exception())
+        except BaseException as error:
+            record_finalization_error("logger exit", error)
+
+        self._active_tools = {tool.name: tool for tool in self._tools if isinstance(tool, Tool)}
+        self._active_tools.update(self._finish_tools)
+
+        try:
+            await state.exit_stack.__aexit__(*current_exception())
+        except BaseException as error:
+            record_finalization_error("provider teardown", error)
+
+        try:
+            if self._session_state_token is not None:
+                _SESSION_STATE.reset(self._session_state_token)
+                self._session_state_token = None
+        except BaseException as error:
+            record_finalization_error("session-state reset", error)
+        finally:
+            self._session_state = None
+
+        finalization_succeeded = exc_val is None and finalization_error is None
+        if (
+            finalization_succeeded
+            and self._last_finish_params is not None
+            and cache_manager.clear_on_success
+            and self._current_task_hash is not None
+        ):
+            try:
+                cache_manager.clear_cache(self._current_task_hash)
+                self._current_task_hash = None
+                self._current_run_state = None
+            except BaseException as error:
+                record_finalization_error("success-cache cleanup", error)
+
+        if exc_val is None and finalization_error is not None:
+            raise finalization_error
 
     async def run_tool(self, tool_call: ToolCall, run_metadata: dict[str, list[Any]]) -> ToolMessage:
         """Execute a single tool call with error handling for invalid JSON/arguments.
@@ -1198,47 +1404,17 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
             tool_end_time=tool_end_time,
         )
 
-    def _unwind_context_overflow(self, messages: list[ChatMessage]) -> tuple[list[ChatMessage], str]:
-        """Drop the latest completed turn, preserving the original task prompt."""
+    def _validate_context_overflow_recovery(self, messages: list[ChatMessage]) -> None:
+        """Require accepted work after the active context boundary before compression."""
         if not self._recover_from_context_overflow:
             raise ContextOverflowError("Context overflow recovery is disabled")
 
-        turn = self._latest_completed_turn(messages)
-        if turn is None:
-            raise self._context_boundary_error(messages)
-
-        turn_start, assistant_message_id = turn
-        if not self._has_prior_completed_turn(messages, turn_start):
-            raise self._context_boundary_error(messages[:turn_start])
-        return messages[:turn_start], assistant_message_id
-
-    @staticmethod
-    def _latest_completed_turn(messages: list[ChatMessage]) -> tuple[int, str] | None:
-        """Return the start index and id for the latest assistant turn.
-
-        A turn-warning message immediately before an assistant response belongs to that
-        assistant turn, so it is unwound with the assistant response.
-        """
-        for index in range(len(messages) - 1, -1, -1):
-            msg = messages[index]
+        for msg in reversed(messages):
             if isinstance(msg, SummaryMessage):
-                return None
-
+                break
             if isinstance(msg, AssistantMessage):
-                if index > 0 and isinstance(messages[index - 1], TurnWarningMessage):
-                    return index - 1, msg.id
-                return index, msg.id
-
-        return None
-
-    @staticmethod
-    def _has_prior_completed_turn(messages: list[ChatMessage], before_index: int) -> bool:
-        for msg in reversed(messages[:before_index]):
-            if isinstance(msg, SummaryMessage):
-                return False
-            if isinstance(msg, AssistantMessage):
-                return True
-        return False
+                return
+        raise self._context_boundary_error(messages)
 
     @staticmethod
     def _context_boundary_error(messages: list[ChatMessage]) -> ContextOverflowError:
@@ -1247,6 +1423,161 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
         )
         return ContextOverflowError(f"Context overflow reached the {boundary}")
 
+    def _checkpoint_run_state(
+        self,
+        messages: list[ChatMessage],
+        full_message_history: list[list[ChatMessage]],
+        run_metadata_by_turn: dict[str, dict[str, list[Any]]],
+        task_hash: str,
+        *,
+        finish_tool_name: str | None = None,
+        finish_params: BaseModel | None = None,
+        pending_assistant_id: str | None = None,
+        pending_tool_calls: list[ToolCall] | None = None,
+    ) -> None:
+        """Snapshot the latest accepted conversation state for interruption recovery."""
+        self._current_run_state = CacheState(
+            msgs=list(messages),
+            full_msg_history=[list(group) for group in full_message_history],
+            run_metadata_by_turn={turn_id: dict(metadata) for turn_id, metadata in run_metadata_by_turn.items()},
+            task_hash=task_hash,
+            agent_name=self._name,
+            finish_tool_name=finish_tool_name,
+            finish_params=finish_params.model_dump(mode="json") if finish_params is not None else None,
+            pending_assistant_id=pending_assistant_id,
+            pending_tool_calls=list(pending_tool_calls or []),
+        )
+
+    def _successful_finish_tool_name(
+        self,
+        tool_messages: list[ToolMessage],
+        finish_params: BaseModel | None,
+    ) -> str | None:
+        """Return the successful finish tool represented by ``finish_params``."""
+        if finish_params is None:
+            return None
+        for tool_message in reversed(tool_messages):
+            if tool_message.success and tool_message.name in self._finish_tools:
+                return tool_message.name
+        raise RuntimeError("Successful finish parameters have no matching successful finish tool result")
+
+    async def _execute_assistant_tool_calls(
+        self,
+        assistant_message: AssistantMessage,
+        tool_calls: list[ToolCall],
+        run_metadata: dict[str, list[Any]],
+        *,
+        initial_tool_messages: list[ToolMessage] | None = None,
+        initial_user_messages: list[UserMessage] | None = None,
+        adapt_text_only: bool,
+        on_tool_result: Callable[
+            [AssistantMessage, list[ToolMessage], list[UserMessage], list[ToolCall], FinishParams | None],
+            None,
+        ]
+        | None = None,
+    ) -> tuple[list[ToolMessage], list[UserMessage], FinishParams | None]:
+        """Execute ordered calls and checkpoint complete semantic results before logging."""
+        finish_params: FinishParams | None = None
+        tool_messages = list(initial_tool_messages or [])
+        user_messages = list(initial_user_messages or [])
+        finish_call_names = [tc.name for tc in assistant_message.tool_calls if tc.name in self._finish_tools]
+        reject_all_finish_calls = len(finish_call_names) > 1
+
+        for index, tool_call in enumerate(tool_calls):
+            remaining_tool_calls = tool_calls[index + 1 :]
+            skipped_messages: list[ToolMessage] = []
+            if reject_all_finish_calls and tool_call.name in self._finish_tools:
+                now = perf_counter()
+                tool_message = ToolMessage(
+                    content=(
+                        f"Cannot call finish tool '{tool_call.name}': multiple finish tools "
+                        f"({sorted(set(finish_call_names))}) were called in the same turn. "
+                        "Only one finish tool may be called per turn — retry with a single "
+                        "finish tool call."
+                    ),
+                    tool_call_id=tool_call.tool_call_id,
+                    name=tool_call.name,
+                    args_was_valid=True,
+                    success=False,
+                    tool_start_time=now,
+                    tool_end_time=now,
+                )
+            else:
+                tool_message = await self.run_tool(tool_call, run_metadata)
+
+            new_user_messages: list[UserMessage] = []
+            if adapt_text_only:
+                transformed_tool_messages, new_user_messages = _handle_text_only_tool_responses([tool_message])
+                tool_message = transformed_tool_messages[0]
+
+            tool_messages.append(tool_message)
+            user_messages.extend(new_user_messages)
+            if tool_message.success and tool_message.name in self._finish_tools:
+                finish_tool = self._finish_tools[tool_message.name]
+                finish_params = finish_tool.parameters.model_validate_json(tool_call.arguments)
+                for skipped_call in remaining_tool_calls:
+                    now = perf_counter()
+                    skipped_message = ToolMessage(
+                        content=(
+                            f"Skipped tool '{skipped_call.name}' because finish tool "
+                            f"'{tool_message.name}' completed successfully earlier in the same turn."
+                        ),
+                        tool_call_id=skipped_call.tool_call_id,
+                        name=skipped_call.name,
+                        success=False,
+                        tool_start_time=now,
+                        tool_end_time=now,
+                    )
+                    skipped_messages.append(skipped_message)
+                tool_messages.extend(skipped_messages)
+                remaining_tool_calls = []
+
+            if on_tool_result is not None:
+                on_tool_result(
+                    assistant_message,
+                    list(tool_messages),
+                    list(user_messages),
+                    list(remaining_tool_calls),
+                    finish_params,
+                )
+
+            self._logger.tool_result(tool_message)
+            for skipped_message in skipped_messages:
+                self._logger.tool_result(skipped_message)
+            for user_message in new_user_messages:
+                self._logger.user_message(user_message)
+
+            if finish_params is not None:
+                break
+
+        return tool_messages, user_messages, finish_params
+
+    async def _step_with_semantic_results(
+        self,
+        messages: list[ChatMessage],
+        run_metadata: dict[str, list[Any]],
+        turn: int = 0,
+        max_turns: int = 0,
+        on_tool_result: Callable[
+            [AssistantMessage, list[ToolMessage], list[UserMessage], list[ToolCall], FinishParams | None],
+            None,
+        ]
+        | None = None,
+    ) -> tuple[AssistantMessage, list[ToolMessage], list[UserMessage], FinishParams | None]:
+        """Execute a run-loop step including generated text-only user messages."""
+        assistant_message = await self._client.generate(messages, self._active_tools)
+        if turn > 0:
+            self._logger.assistant_message(turn, max_turns, assistant_message)
+
+        tool_messages, user_messages, finish_params = await self._execute_assistant_tool_calls(
+            assistant_message,
+            assistant_message.tool_calls,
+            run_metadata,
+            adapt_text_only=self._text_only_tool_responses,
+            on_tool_result=on_tool_result,
+        )
+        return assistant_message, tool_messages, user_messages, finish_params
+
     async def step(
         self,
         messages: list[ChatMessage],
@@ -1254,112 +1585,88 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
         turn: int = 0,
         max_turns: int = 0,
     ) -> tuple[AssistantMessage, list[ToolMessage], FinishParams | None]:
-        """Execute one agent step: generate assistant message and run any requested tool calls.
-
-        Args:
-            messages: Current conversation messages
-            run_metadata: Metadata storage for tool results
-            turn: Current turn number (1-indexed) for logging
-            max_turns: Maximum turns for logging
-
-        Returns the assistant message, tool execution results, and finish tool call (if present).
-
-        """
+        """Execute one public agent step and return raw three-value results."""
         assistant_message = await self._client.generate(messages, self._active_tools)
-
-        # Log assistant message immediately
         if turn > 0:
             self._logger.assistant_message(turn, max_turns, assistant_message)
 
-        tool_messages: list[ToolMessage] = []
-        if assistant_message.tool_calls:
-            # If multiple finish tools were called in one turn, refuse all of them without
-            # executing — silently picking one would discard the model's other intent and
-            # may swap in contradictory params. Force the model to retry with a single call.
-            finish_call_names = [tc.name for tc in assistant_message.tool_calls if tc.name in self._finish_tools]
-            reject_all_finish_calls = len(finish_call_names) > 1
-
-            for tool_call_index, tool_call in enumerate(assistant_message.tool_calls):
-                if reject_all_finish_calls and tool_call.name in self._finish_tools:
-                    now = perf_counter()
-                    tool_message = ToolMessage(
-                        content=(
-                            f"Cannot call finish tool '{tool_call.name}': multiple finish tools "
-                            f"({sorted(set(finish_call_names))}) were called in the same turn. "
-                            "Only one finish tool may be called per turn — retry with a single "
-                            "finish tool call."
-                        ),
-                        tool_call_id=tool_call.tool_call_id,
-                        name=tool_call.name,
-                        args_was_valid=True,
-                        success=False,
-                        tool_start_time=now,
-                        tool_end_time=now,
-                    )
-                    tool_messages.append(tool_message)
-                    self._logger.tool_result(tool_message)
-                    continue
-
-                tool_message = await self.run_tool(tool_call, run_metadata)
-                tool_messages.append(tool_message)
-
-                # Log tool result immediately
-                self._logger.tool_result(tool_message)
-
-                if tool_message.success and tool_message.name in self._finish_tools:
-                    finish_tool = self._finish_tools[tool_message.name]
-                    finish_params = finish_tool.parameters.model_validate_json(tool_call.arguments)
-                    for skipped_call in assistant_message.tool_calls[tool_call_index + 1 :]:
-                        now = perf_counter()
-                        skipped_message = ToolMessage(
-                            content=(
-                                f"Skipped tool '{skipped_call.name}' because finish tool "
-                                f"'{tool_message.name}' completed successfully earlier in the same turn."
-                            ),
-                            tool_call_id=skipped_call.tool_call_id,
-                            name=skipped_call.name,
-                            success=False,
-                            tool_start_time=now,
-                            tool_end_time=now,
-                        )
-                        tool_messages.append(skipped_message)
-                        self._logger.tool_result(skipped_message)
-                    return assistant_message, tool_messages, finish_params
-
-        return assistant_message, tool_messages, None
+        tool_messages, _user_messages, finish_params = await self._execute_assistant_tool_calls(
+            assistant_message,
+            assistant_message.tool_calls,
+            run_metadata,
+            adapt_text_only=False,
+        )
+        return assistant_message, tool_messages, finish_params
 
     async def summarize_messages(
         self,
         messages: list[ChatMessage],
         run_metadata_by_turn: dict[str, dict[str, list[Any]]],
     ) -> tuple[list[ChatMessage], list[ChatMessage]]:
-        """Summarize messages, unwinding completed turns if summarization overflows."""
-        current_messages = messages
-        while True:
+        """Summarize messages without mutating accepted history on failure."""
+        del run_metadata_by_turn
+        return await self._summarize_message_prefix(messages, len(messages))
+
+    async def _summarize_older_context(
+        self,
+        messages: list[ChatMessage],
+    ) -> tuple[list[ChatMessage], list[ChatMessage]]:
+        """Summarize the largest fitting older prefix while retaining the latest turn."""
+        latest_summary_index = max(
+            (index for index, message in enumerate(messages) if isinstance(message, SummaryMessage)),
+            default=-1,
+        )
+        assistant_turns: list[tuple[int, AssistantMessage]] = []
+        for index, message in enumerate(messages):
+            if index <= latest_summary_index or not isinstance(message, AssistantMessage):
+                continue
+            turn_start = index - 1 if index > 0 and isinstance(messages[index - 1], TurnWarningMessage) else index
+            assistant_turns.append((turn_start, message))
+
+        if len(assistant_turns) < 2:
+            raise self._context_boundary_error(messages)
+
+        last_overflow: ContextOverflowError | None = None
+        # Start with all older accepted turns, then progressively reduce to a
+        # complete older-turn prefix if the summarizer itself reaches capacity.
+        for prefix_end, retained_assistant in reversed(assistant_turns[1:]):
+            estimated_prefix_tokens = retained_assistant.token_usage.input
+            if estimated_prefix_tokens and estimated_prefix_tokens >= self._client.max_tokens:
+                continue
             try:
-                task_context: list[ChatMessage] = list(
-                    takewhile(lambda m: not isinstance(m, (AssistantMessage, SummaryMessage)), current_messages)
-                )
+                return await self._summarize_message_prefix(messages, prefix_end)
+            except ContextOverflowError as error:
+                last_overflow = error
 
-                summary_prompt = [*current_messages, UserMessage(content=MESSAGE_SUMMARIZER)]
+        if last_overflow is not None:
+            raise last_overflow
+        raise self._context_boundary_error(messages)
 
-                # Give the summarizer the active tools so it can interpret prior tool calls/results.
-                summary = await self._client.generate(summary_prompt, self._active_tools)
+    async def _summarize_message_prefix(
+        self,
+        messages: list[ChatMessage],
+        prefix_end: int,
+    ) -> tuple[list[ChatMessage], list[ChatMessage]]:
+        """Summarize one complete prefix and leave its remainder byte-for-byte intact."""
+        task_context: list[ChatMessage] = list(
+            takewhile(lambda m: not isinstance(m, (AssistantMessage, SummaryMessage)), messages)
+        )
+        messages_to_summarize = messages[:prefix_end]
 
-                summary_bridge_prompt = MESSAGE_SUMMARIZER_BRIDGE_TEMPLATE.format(summary=summary.content)
-                summary_bridge = SummaryMessage(content=summary_bridge_prompt)
-                # Use a user acknowledgement to avoid consecutive assistant messages with strict providers.
-                acknowledgement_msg = UserMessage(content="Got it, thanks!")
+        summary_prompt = [*messages_to_summarize, UserMessage(content=MESSAGE_SUMMARIZER)]
 
-                summary_content = summary.content if isinstance(summary.content, str) else str(summary.content)
-                self._logger.context_summarization_complete(summary_content, summary_bridge_prompt)
+        # Give the summarizer the active tools so it can interpret prior tool calls/results.
+        summary = await self._client.generate(summary_prompt, self._active_tools)
 
-                return current_messages, [*task_context, summary_bridge, acknowledgement_msg]
-            except ContextOverflowError:
-                # Summarization can overflow too; drop the latest completed turn and retry.
-                # _unwind_context_overflow raises if that would cross a progress boundary.
-                current_messages, dropped_turn_id = self._unwind_context_overflow(current_messages)
-                run_metadata_by_turn.pop(dropped_turn_id, None)
+        summary_bridge_prompt = MESSAGE_SUMMARIZER_BRIDGE_TEMPLATE.format(summary=summary.content)
+        summary_bridge = SummaryMessage(content=summary_bridge_prompt)
+        # Use a user acknowledgement to avoid consecutive assistant messages with strict providers.
+        acknowledgement_msg = UserMessage(content="Got it, thanks!")
+
+        summary_content = summary.content if isinstance(summary.content, str) else str(summary.content)
+        self._logger.context_summarization_complete(summary_content, summary_bridge_prompt)
+
+        return messages_to_summarize, [*task_context, summary_bridge, acknowledgement_msg, *messages[prefix_end:]]
 
     async def run(
         self,
@@ -1406,28 +1713,60 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                 f"Use `async with agent.session(...) as session: await session.run(...)` instead."
             )
 
-        # Compute task hash for caching/resume
-        task_hash = compute_task_hash(init_msgs)
+        state = _SESSION_STATE.get(None)
+        full_system_prompt = self._build_system_prompt()
+
+        # Compute the complete logical-run identity for caching/resume.
+        task_hash = compute_task_hash(
+            init_msgs,
+            agent_name=self._name,
+            model_slug=self._client.model_slug,
+            system_prompt=full_system_prompt,
+            tool_names=(name for name in self._active_tools if name not in self._finish_tools),
+            finish_tool_names=self._finish_tools,
+            input_files=state.cache_input_files if state else (),
+            skill_files=state.cache_skill_files if state else (),
+        )
         self._current_task_hash = task_hash
 
         # Initialize cache manager
         cache_manager = CacheManager(clear_on_success=self._clear_cache_on_success)
         resumed = False
         cached_run_metadata_by_turn: dict[str, dict[str, list[Any]]] | None = None
+        restored_finish_params: FinishParams | None = None
+        restored_pending_assistant_id: str | None = None
+        restored_pending_tool_calls: list[ToolCall] = []
 
         # Try to resume from cache if requested
         if self._resume:
-            state = _SESSION_STATE.get()
-            cached = cache_manager.load_state(task_hash)
+            remote_restore: tempfile.TemporaryDirectory[str] | None = None
+            local_restore_dir = state.exec_env.temp_dir if state and state.exec_env else None
+            restore_dir = local_restore_dir
+            if state and state.exec_env and restore_dir is None:
+                remote_restore = tempfile.TemporaryDirectory(prefix="stirrup_cache_restore_")
+                restore_dir = Path(remote_restore.name)
+            try:
+                cached = cache_manager.load_state(task_hash, restore_files_to=restore_dir)
+                if cached and remote_restore is not None and state and state.exec_env:
+                    await state.exec_env.replace_managed_snapshot(Path(remote_restore.name))
+            finally:
+                if remote_restore is not None:
+                    remote_restore.cleanup()
             if cached:
-                # Restore files to exec env
-                if state.exec_env and state.exec_env.temp_dir:
-                    cache_manager.restore_files(task_hash, state.exec_env.temp_dir)
-
                 # Restore state
                 msgs = cached.msgs
                 full_msg_history = cached.full_msg_history
                 cached_run_metadata_by_turn = cached.run_metadata_by_turn
+                self._current_run_state = cached
+                if cached.finish_params is not None:
+                    finish_tool = self._finish_tools.get(cached.finish_tool_name or "")
+                    if finish_tool is None:
+                        raise ValueError(
+                            f"Cached terminal state references unavailable finish tool {cached.finish_tool_name!r}"
+                        )
+                    restored_finish_params = finish_tool.parameters.model_validate(cached.finish_params)  # type: ignore[assignment]
+                restored_pending_assistant_id = cached.pending_assistant_id
+                restored_pending_tool_calls = list(cached.pending_tool_calls)
                 resumed = True
                 restored_turn = _get_turn_count(full_msg_history, msgs)
                 self._logger.info(f"Resuming from cached state at turn {restored_turn}")
@@ -1437,8 +1776,6 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
         if not resumed:
             msgs: list[ChatMessage] = []
 
-            # Build the complete system prompt (base + input files + user instructions)
-            full_system_prompt = self._build_system_prompt()
             msgs.append(SystemMessage(content=full_system_prompt))
 
             if isinstance(init_msgs, str):
@@ -1472,18 +1809,88 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
         total_tool_calls = 0
         total_input_tokens = 0
         total_output_tokens = 0
-        finish_params: FinishParams | None = None
+        finish_params: FinishParams | None = restored_finish_params
 
-        while _get_turn_count(full_msg_history, msgs) < self._max_turns:
+        # A logger or later tool may have interrupted an ordered tool-call batch.
+        # Resume only the remaining calls; completed results are already in msgs.
+        if finish_params is None and restored_pending_tool_calls:
+            pending_assistant = next(
+                (
+                    message
+                    for message in reversed(msgs)
+                    if isinstance(message, AssistantMessage) and message.id == restored_pending_assistant_id
+                ),
+                None,
+            )
+            if pending_assistant is None:
+                raise ValueError(
+                    f"Cached pending tool calls reference missing assistant {restored_pending_assistant_id!r}"
+                )
+            pending_assistant_index = msgs.index(pending_assistant)
+            pending_turn_prefix = msgs[:pending_assistant_index]
+            pending_turn_results = msgs[pending_assistant_index + 1 :]
+            if any(not isinstance(message, (ToolMessage, UserMessage)) for message in pending_turn_results):
+                raise ValueError("Cached pending tool calls contain unsupported messages after their assistant turn")
+            existing_tool_messages = [message for message in pending_turn_results if isinstance(message, ToolMessage)]
+            existing_user_messages = [message for message in pending_turn_results if isinstance(message, UserMessage)]
+            pending_turn_metadata = run_metadata_by_turn.setdefault(pending_assistant.id, {})
+
+            def checkpoint_pending_tool_result(
+                assistant: AssistantMessage,
+                partial_tool_messages: list[ToolMessage],
+                partial_user_messages: list[UserMessage],
+                remaining_tool_calls: list[ToolCall],
+                partial_finish_params: FinishParams | None,
+            ) -> None:
+                finish_tool_name = self._successful_finish_tool_name(
+                    partial_tool_messages,
+                    partial_finish_params,
+                )
+                self._checkpoint_run_state(
+                    [
+                        *pending_turn_prefix,
+                        assistant,
+                        *partial_tool_messages,
+                        *partial_user_messages,
+                    ],
+                    full_msg_history,
+                    run_metadata_by_turn,
+                    task_hash,
+                    finish_tool_name=finish_tool_name,
+                    finish_params=partial_finish_params,
+                    pending_assistant_id=assistant.id if remaining_tool_calls else None,
+                    pending_tool_calls=remaining_tool_calls,
+                )
+
+            resumed_tool_messages, resumed_user_messages, finish_params = await self._execute_assistant_tool_calls(
+                pending_assistant,
+                restored_pending_tool_calls,
+                pending_turn_metadata,
+                initial_tool_messages=existing_tool_messages,
+                initial_user_messages=existing_user_messages,
+                adapt_text_only=self._text_only_tool_responses,
+                on_tool_result=checkpoint_pending_tool_result,
+            )
+            msgs[:] = [
+                *pending_turn_prefix,
+                pending_assistant,
+                *resumed_tool_messages,
+                *resumed_user_messages,
+            ]
+            finish_tool_name = self._successful_finish_tool_name(resumed_tool_messages, finish_params)
+            self._checkpoint_run_state(
+                msgs,
+                full_msg_history,
+                run_metadata_by_turn,
+                task_hash,
+                finish_tool_name=finish_tool_name,
+                finish_params=finish_params,
+            )
+
+        while finish_params is None and _get_turn_count(full_msg_history, msgs) < self._max_turns:
             turn = _get_turn_count(full_msg_history, msgs)
             # Capture current state for potential caching (before any async work)
-            self._current_run_state = CacheState(
-                msgs=list(msgs),
-                full_msg_history=[list(group) for group in full_msg_history],
-                run_metadata_by_turn={turn_id: dict(metadata) for turn_id, metadata in run_metadata_by_turn.items()},
-                task_hash=task_hash,
-                agent_name=self._name,
-            )
+            self._checkpoint_run_state(msgs, full_msg_history, run_metadata_by_turn, task_hash)
             if self._max_turns - turn <= self._turns_remaining_warning_threshold and turn != 0:
                 num_turns_remaining_msg = _num_turns_remaining_msg(self._max_turns - turn)
                 msgs.append(num_turns_remaining_msg)
@@ -1491,21 +1898,77 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
 
             while True:
                 turn_metadata: dict[str, list[Any]] = {}
+
+                def checkpoint_tool_result(
+                    assistant: AssistantMessage,
+                    partial_tool_messages: list[ToolMessage],
+                    partial_user_messages: list[UserMessage],
+                    remaining_tool_calls: list[ToolCall],
+                    partial_finish_params: FinishParams | None,
+                    checkpoint_messages: list[ChatMessage] = msgs,
+                    checkpoint_metadata: dict[str, list[Any]] = turn_metadata,
+                ) -> None:
+                    run_metadata_by_turn[assistant.id] = checkpoint_metadata
+                    finish_tool_name = self._successful_finish_tool_name(
+                        partial_tool_messages,
+                        partial_finish_params,
+                    )
+                    self._checkpoint_run_state(
+                        [
+                            *checkpoint_messages,
+                            assistant,
+                            *partial_tool_messages,
+                            *partial_user_messages,
+                        ],
+                        full_msg_history,
+                        run_metadata_by_turn,
+                        task_hash,
+                        finish_tool_name=finish_tool_name,
+                        finish_params=partial_finish_params,
+                        pending_assistant_id=assistant.id if remaining_tool_calls else None,
+                        pending_tool_calls=remaining_tool_calls,
+                    )
+
                 try:
                     # Pass turn info to step() for real-time logging
-                    assistant_message, tool_messages, finish_params = await self.step(
+                    (
+                        assistant_message,
+                        tool_messages,
+                        user_messages,
+                        finish_params,
+                    ) = await self._step_with_semantic_results(
                         msgs,
                         turn_metadata,
                         turn=_get_turn_count(full_msg_history, msgs) + 1,
                         max_turns=self._max_turns,
+                        on_tool_result=checkpoint_tool_result,
                     )
                     break
                 except ContextOverflowError:
-                    msgs, dropped_turn_id = self._unwind_context_overflow(msgs)
-                    run_metadata_by_turn.pop(dropped_turn_id, None)
+                    self._validate_context_overflow_recovery(msgs)
+                    try:
+                        messages_to_summarize, compressed_messages = await self._summarize_older_context(msgs)
+                    except ContextOverflowError as error:
+                        # Accepted assistant/tool work is a durable progress boundary. Keep it
+                        # intact so a resumed run cannot replay its side effects.
+                        self._checkpoint_run_state(msgs, full_msg_history, run_metadata_by_turn, task_hash)
+                        raise self._context_boundary_error(msgs) from error
+                    full_msg_history.append(messages_to_summarize)
+                    msgs = compressed_messages
+                    self._checkpoint_run_state(msgs, full_msg_history, run_metadata_by_turn, task_hash)
 
             # Update cumulative stats
             run_metadata_by_turn[assistant_message.id] = turn_metadata
+            finish_tool_name = self._successful_finish_tool_name(tool_messages, finish_params)
+            # Advance the durable boundary before callbacks or summary hooks.
+            self._checkpoint_run_state(
+                [*msgs, assistant_message, *tool_messages, *user_messages],
+                full_msg_history,
+                run_metadata_by_turn,
+                task_hash,
+                finish_tool_name=finish_tool_name,
+                finish_params=finish_params,
+            )
             accepted_turn = _get_turn_count(full_msg_history, msgs) + 1
             total_tool_calls += len(tool_messages)
             total_input_tokens += assistant_message.token_usage.input
@@ -1515,14 +1978,6 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
             if step_callback:
                 step_callback(accepted_turn, total_tool_calls, total_input_tokens, total_output_tokens)
 
-            user_messages: list[UserMessage] = []
-            if self._text_only_tool_responses:
-                tool_messages, user_messages = _handle_text_only_tool_responses(tool_messages)
-
-            # Log user messages (e.g., image content extracted from tool responses)
-            for user_msg in user_messages:
-                self._logger.user_message(user_msg)
-
             msgs.extend([assistant_message, *tool_messages, *user_messages])
 
             if finish_params:
@@ -1531,8 +1986,14 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
             pct_context_used = assistant_message.token_usage.total / self._client.max_tokens
             if pct_context_used >= self._context_summarization_cutoff and accepted_turn != self._max_turns:
                 self._logger.context_summarization_start(pct_context_used, self._context_summarization_cutoff)
-                messages_to_summarize, msgs = await self.summarize_messages(msgs, run_metadata_by_turn)
+                try:
+                    messages_to_summarize, msgs = await self.summarize_messages(msgs, run_metadata_by_turn)
+                except ContextOverflowError as error:
+                    # Accepted turns remain resumable if the summary request itself cannot fit.
+                    self._checkpoint_run_state(msgs, full_msg_history, run_metadata_by_turn, task_hash)
+                    raise self._context_boundary_error(msgs) from error
                 full_msg_history.append(messages_to_summarize)
+                self._checkpoint_run_state(msgs, full_msg_history, run_metadata_by_turn, task_hash)
 
             # Avoid successive assistant messages (only if next turn won't show turns remaining)
             next_turn_will_show_warning = self._max_turns - accepted_turn <= self._turns_remaining_warning_threshold
@@ -1543,6 +2004,7 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
                 and not next_turn_will_show_warning
             ):
                 msgs.extend([UserMessage(content="Please continue the task")])
+                self._checkpoint_run_state(msgs, full_msg_history, run_metadata_by_turn, task_hash)
 
         if finish_params is None:
             LOGGER.error(
@@ -1559,12 +2021,6 @@ class Agent[FinishParams: BaseModel, FinishMeta]:
         # Store for __aexit__ to access (on instance for this agent)
         self._last_finish_params = finish_params
         self._last_run_metadata = run_metadata
-
-        # Clear cache on successful completion (finish_params is set)
-        if finish_params is not None and cache_manager.clear_on_success:
-            cache_manager.clear_cache(task_hash)
-            self._current_task_hash = None
-            self._current_run_state = None
 
         return finish_params, full_msg_history, run_metadata
 
