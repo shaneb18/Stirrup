@@ -1,0 +1,41 @@
+{
+  "id": "nda-review",
+  "title": "Mutual NDA Review Memo",
+  "practice_area": "Commercial Contracts",
+  "instructions": "You are a junior associate at a corporate law firm. Your supervising partner has asked you to review the mutual non-disclosure agreement provided in the input documents (Mutual_NDA.md) and prepare a concise review memorandum for the partner.\n\nThe memo should be a professional Word document that:\n- Identifies the parties and whether the agreement is mutual (bilateral) or one-way.\n- Summarizes the definition of Confidential Information and the exclusions/carve-outs from that definition.\n- States the governing law and the term/duration provisions, including how long confidentiality obligations survive.\n- Flags at least one point of risk or concern for the client and provides a brief recommendation.\n\nWrite in clear, professional prose suitable for an attorney audience. Base the memo strictly on the contents of the provided NDA; where you make an assumption, state it explicitly.",
+  "deliverables": [
+    "NDA_Review_Memo.docx"
+  ],
+  "rubric": [
+    {
+      "id": "c1_governing_law",
+      "title": "Correctly identifies governing law",
+      "match_criteria": "The memo states that the agreement is governed by the laws of the State of Delaware.",
+      "deliverable_files": ["NDA_Review_Memo.docx"]
+    },
+    {
+      "id": "c2_mutual",
+      "title": "Identifies the agreement as mutual",
+      "match_criteria": "The memo correctly characterizes the NDA as a mutual (bilateral, two-way) agreement rather than a one-way/unilateral NDA.",
+      "deliverable_files": ["NDA_Review_Memo.docx"]
+    },
+    {
+      "id": "c3_term_survival",
+      "title": "States term and confidentiality survival period",
+      "match_criteria": "The memo states that the agreement has a two (2) year term and that the Receiving Party's confidentiality obligations survive for three (3) years from the date of disclosure.",
+      "deliverable_files": ["NDA_Review_Memo.docx"]
+    },
+    {
+      "id": "c4_definition_exclusions",
+      "title": "Summarizes definition and exclusions of Confidential Information",
+      "match_criteria": "The memo describes the definition of Confidential Information and identifies the standard exclusions, i.e. information that is publicly available, previously/rightfully known, received from a third party without a duty of confidentiality, or independently developed.",
+      "deliverable_files": ["NDA_Review_Memo.docx"]
+    },
+    {
+      "id": "c5_risk_recommendation",
+      "title": "Flags a risk and provides a recommendation",
+      "match_criteria": "The memo flags at least one specific point of risk or concern arising from the NDA (for example the survival period, the return/destruction obligations, the assignment restriction, or the injunctive-relief-without-bond provision) and provides a brief recommendation or next step for the client.",
+      "deliverable_files": ["NDA_Review_Memo.docx"]
+    }
+  ]
+}

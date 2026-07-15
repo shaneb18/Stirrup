@@ -1,0 +1,6 @@
+output/
+tasks/
+__pycache__/
+*.pyc
+*.md
+.gitignore
